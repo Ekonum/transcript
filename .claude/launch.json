@@ -1,0 +1,59 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "client-apercu",
+      "runtimeExecutable": "web/client/node_modules/.bin/vite",
+      "runtimeArgs": [
+        "web/client",
+        "--config",
+        "web/client/vite.config.js",
+        "--port",
+        "5174",
+        "--strictPort"
+      ],
+      "port": 5174
+    },
+    {
+      "name": "serveur-dev",
+      "runtimeExecutable": "/private/tmp/claude-501/-Users-robin-Projets-transcript/e2cd3828-df20-4dc7-9495-bf559e8fcf5a/scratchpad/venv-web/bin/uvicorn",
+      "runtimeArgs": [
+        "web.app.main:create_app",
+        "--factory",
+        "--port",
+        "8097"
+      ],
+      "env": {
+        "EKOVIDEO_WEB_DEV_MODE": "1",
+        "EKOVIDEO_WEB_STATE": "/private/tmp/claude-501/-Users-robin-Projets-transcript/e2cd3828-df20-4dc7-9495-bf559e8fcf5a/scratchpad/etat-dev",
+        "GEMINI_API_KEY": "cle-factice-aucun-appel-ne-passera",
+        "EKOVIDEO_DEV_USER": "robin@ekonum.fr"
+      },
+      "port": 8097
+    },
+    {
+      "name": "api-apercu",
+      "runtimeExecutable": "/private/tmp/claude-501/-Users-robin-Projets-EkoVideoCompressor/e2cd3828-df20-4dc7-9495-bf559e8fcf5a/scratchpad/venv/bin/uvicorn",
+      "runtimeArgs": [
+        "lancer:app",
+        "--app-dir",
+        "/private/tmp/claude-501/-Users-robin-Projets-EkoVideoCompressor/e2cd3828-df20-4dc7-9495-bf559e8fcf5a/scratchpad/apercu",
+        "--port",
+        "8098"
+      ],
+      "port": 8098
+    },
+    {
+      "name": "api-progression",
+      "runtimeExecutable": "/private/tmp/claude-501/-Users-robin-Projets-EkoVideoCompressor/e2cd3828-df20-4dc7-9495-bf559e8fcf5a/scratchpad/venv/bin/uvicorn",
+      "runtimeArgs": [
+        "lancer_lent:app",
+        "--app-dir",
+        "/private/tmp/claude-501/-Users-robin-Projets-EkoVideoCompressor/e2cd3828-df20-4dc7-9495-bf559e8fcf5a/scratchpad/apercu",
+        "--port",
+        "8099"
+      ],
+      "port": 8099
+    }
+  ]
+}
