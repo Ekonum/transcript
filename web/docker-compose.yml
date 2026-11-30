@@ -75,6 +75,14 @@ services:
       # y font office de serrure.
       EKOVIDEO_ENROLEMENT: "1"
 
+      # Stockage vidéo : Drive partagé, identité fédérée sans clé (web/bin/provisionner_gcp.sh)
+      EKOVIDEO_GCP_FOURNISSEUR: "projects/917294492697/locations/global/workloadIdentityPools/transcript/providers/serveur"
+      EKOVIDEO_GCP_COMPTE: "transcript-stockage@transcript-509912.iam.gserviceaccount.com"
+      EKOVIDEO_VIDEO_DOSSIER: "0AHJJzO0VawJuUk9PVA"
+      # Récupération d'historique : client OAuth (pas un secret), et qui la voit (« * » = tous)
+      EKOVIDEO_GOOGLE_CLIENT_ID: "917294492697-kfm4dn0fkfbaisvtmv3k3j51t7i2ls2v.apps.googleusercontent.com"
+      EKOVIDEO_RECOVERY_USERS: "*"
+
       EKOVIDEO_WEB_STATE: "/data"
 
     volumes:
