@@ -2199,7 +2199,7 @@ def create_app(
             verifier=device_verifier or KeycloakVerifier(
                 config.keycloak_issuer, config.keycloak_audience,
                 config.keycloak_device_party, config.keycloak_jwks_url,
-                jwk_client=keycloak._client()),
+                jwk_client=keycloak._client(), required_app_scope=f"app-{config.keycloak_audience}"),
         )
 
     register_recovery_routes(

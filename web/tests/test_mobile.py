@@ -11,11 +11,9 @@ from fastapi.testclient import TestClient
 
 from .test_api import FauxStockage, _settings
 from .test_keycloak_identity import AUDIENCE, ISSUER, SignedTokens
-from app.auth import KeycloakVerifier
 from app.db import Database
 from app.main import create_app
 from app.mobile import PIECE_ALIGNMENT
-from types import SimpleNamespace
 
 DEVICE = "ekonum-device"
 
@@ -28,8 +26,6 @@ class MobileRecordingTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tokens = SignedTokens()
-        jwk = SimpleNamespace(get_signing_key_from_jwt=lambda _: SimpleNamespace(key=cls.tokens.key.public_key()))
-        cls.device = KeycloakVerifier(ISSUER, AUDIENCE, DEVICE, jwk_client=jwk)
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup)
@@ -44,10 +40,11 @@ class MobileRecordingTests(unittest.TestCase):
 
     def client(self, **changes):
         return TestClient(create_app(replace(self.settings, **changes), database=self.db,
-                                     keycloak_verifier=self.tokens.verifier, device_verifier=self.device,
+                                     keycloak_verifier=self.tokens.verifier,
                                      stockage_factory=lambda: self.drive))
 
     def auth(self, **claims):
+        claims.setdefault("scope", f"openid app-{AUDIENCE}")
         return {"Authorization": "Bearer " + self.tokens.token(azp=DEVICE, **claims), "Tus-Resumable": "1.0.0"}
 
     def create(self, client, **extra):
@@ -115,11 +112,25 @@ class MobileRecordingTests(unittest.TestCase):
             # And the phone token opens nothing else.
             self.assertEqual(client.get("/api/jobs", headers={"Authorization": self.auth()["Authorization"]}).status_code, 401)
 
+    def test_phone_token_must_be_limited_to_transcript(self):
+        cases = (
+            {"remove": ("scope",)},
+            {"scope": "openid app-other"},
+            {"scope": f"openid app-{AUDIENCE} app-other"},
+            {"scope": [f"app-{AUDIENCE}"]},
+        )
+        with self.client() as client:
+            for claims in cases:
+                with self.subTest(claims=claims):
+                    result = self.create(client, **self.auth(**claims))
+                    self.assertEqual(result.status_code, 401)
+            accepted = self.create(client, **self.auth(scope=f"openid offline_access app-{AUDIENCE}"))
+            self.assertEqual(accepted.status_code, 201)
+
     def test_someone_else_cannot_see_or_append(self):
         with self.client() as client:
             location = self.create(client).headers["Location"]
-            other = {"Authorization": "Bearer " + self.tokens.token(azp=DEVICE, sub="subject-b", email="b@example.test"),
-                     "Tus-Resumable": "1.0.0"}
+            other = self.auth(sub="subject-b", email="b@example.test")
             self.assertEqual(client.head(location, headers=other).status_code, 404)
 
     def test_missing_checksum_metadata_or_bad_version(self):
