@@ -256,8 +256,10 @@ Le jeton est celui de la personne : `aud` = transcript, `azp` =
 `ekonum-device` (`EKOVIDEO_KEYCLOAK_DEVICE_PARTY`), admis sur ces routes
 seulement. La réunion arrive « Récupérée, à transcrire » ; « Retraiter » la
 lance depuis le navigateur. Format conseillé : AAC-LC mono 32 kHz 48 kbit/s
-en ADTS, 4 h au plus. Reste à déclarer ces routes dans le manifeste dès que
-le portail permettra d'y ouvrir une exception Cloudflare Access.
+en ADTS, 4 h au plus. Le manifeste déclare `/api/mobile` dans
+`exposes.public_paths` : le portail y pose l'exemption Cloudflare Access
+après approbation (page « Chemins publics »). En mode Access, ces routes
+n'existent pas et répondent 404.
 
 ### Rodage sans intervention
 
