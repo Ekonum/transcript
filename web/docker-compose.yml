@@ -53,8 +53,8 @@ services:
       EKOVIDEO_TRANSCRIPTION_ADMINS: "${EKOVIDEO_TRANSCRIPTION_ADMINS:-}"
       EKONUM_OPENAI_ITEM: "${EKONUM_OPENAI_ITEM:-Ekonum - OpenAI Platform Transcript key}"
 
-      # Plafond mensuel d'équipe (~30 €).
-      EKOVIDEO_MONTHLY_BUDGET_USD: "32"
+      # Plafond mensuel de la clé Gemini dédiée à transcript.
+      EKOVIDEO_MONTHLY_BUDGET_USD: "50"
 
       # Odoo. **Tout passe par la clé personnelle de chacun**, lecture
       # comprise : une recherche faite sous un compte commun ignorerait
