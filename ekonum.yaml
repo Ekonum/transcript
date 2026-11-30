@@ -46,11 +46,8 @@ consumes:
     - ir.model
   ekonum_apps:
     - ekonum-ui                   # CSS et polices, versionnés dans web/client/vendor à la version ci-dessous
-    - secret-broker               # clé Gemini et secret du client Google (web/app/secrets.py)
+    - secret-broker               # clé Gemini dédiée (Applications/transcript), clé OpenAI, secret du client Google (web/app/secrets.py)
   secrets:                        # fiches lues au broker hors de Applications/transcript
-    - item: Ekonum - API Google Gemini
-      field: Clé API
-      justification: Transcrire les réunions, sonder un extrait et enquêter sur le dossier Odoo ; clé partagée de l'équipe.
     - item: Ekonum - OpenAI Platform Transcript key
       field: Clé API
       justification: Transcription avec diarisation, seconde écoute et recherche contextuelle si activées.
