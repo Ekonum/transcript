@@ -167,6 +167,7 @@ class Conclusion:
     autres: list[dict[str, Any]] = field(default_factory=list)
     journal: list[str] = field(default_factory=list)
     usage: CloudUsage = field(default_factory=CloudUsage)
+    retry_cost_usd: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -238,6 +239,7 @@ def enqueter(
     echanges: list[dict[str, str]] | None = None,
     ecartes: list[dict[str, Any]] | None = None,
     agenda_hint: dict[str, Any] | None = None,
+    investigation_factory: Callable[[], Callable] | None = None,
 ) -> Conclusion:
     """Mène l'enquête et rend une conclusion.
 
@@ -250,7 +252,11 @@ def enqueter(
     proposés qu'elle a refusés.
     """
     use_openai = model_id == TEXT_MODEL
-    client = (OpenAITextClient if use_openai else GeminiClient)(api_key, opener=opener)
+    if use_openai:
+        investigate = (investigation_factory() if investigation_factory else
+                       OpenAITextClient(api_key, opener=opener).investigate)
+    else:
+        client = GeminiClient(api_key, opener=opener)
     usage = CloudUsage()
     journal: list[str] = []
     memoire: dict[str, Any] = {}
@@ -295,7 +301,7 @@ def enqueter(
                     "content": "Dernier tour : conclus avec les preuves disponibles. "
                                "Un dossier plausible reste une suggestion à valider.",
                 })
-            output, cost = client.investigate(messages, instructions, outils)
+            output, cost = investigate(messages, instructions, outils)
             usage.add(cost)
             messages.extend(output)
             try:

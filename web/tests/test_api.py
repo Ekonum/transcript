@@ -71,6 +71,7 @@ def _settings(root: Path, **overrides) -> Settings:
         dev_api_key="cle-de-test",
         # The suite simulates Gemini; OpenAI context has its own tests.
         context_default="gemini",
+        openai_context_sol_fast=False,
     )
     base.update(overrides)
     return Settings(**base)

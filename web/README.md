@@ -289,6 +289,7 @@ bout sans humain. Même origine, derrière Access comme le reste.
 | `EKOVIDEO_OPENAI_TRANSCRIPTION` | À `1`, le navigateur utilise le parcours OpenAI pour les nouveaux traitements. Défaut `0` (Gemini). |
 | `EKOVIDEO_TRANSCRIPTION_ADMINS` | Comptes qui peuvent choisir le moteur dans « Mon compte ». Liste séparée par des virgules, vide par défaut. Format `access:adresse-verifiee` (adresse en minuscules) ou `keycloak:sub` (identifiant du compte dans l’issuer configuré). |
 | `EKONUM_OPENAI_ITEM` | Élément du coffre contenant la clé du projet Transcript. Défaut « Ekonum - OpenAI Platform Transcript key », champ « Clé API ». |
+| `EKOVIDEO_OPENAI_CONTEXT_SOL_FAST` | `1` par défaut. Sol Fast utilise une connexion persistante pour chaque enquête de contexte et Terra prend le relais en cas d’échec. Passer à `0` pour utiliser Terra directement. |
 | `EKOVIDEO_MONTHLY_BUDGET_USD` | Plafond d'équipe (défaut 32, soit ~30 €) |
 | `EKOVIDEO_ODOO_URL` / `_DB` / `_LOGIN` | Odoo — facultatif ; absent, l'enrichissement se tait |
 

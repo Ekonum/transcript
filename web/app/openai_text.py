@@ -7,6 +7,7 @@ from typing import Any
 from cloud_transcription import CloudTranscriptionError, CloudUsage, OPENAI_API_BASE, OpenAITranscribeProvider
 
 TEXT_MODEL = "gpt-6.1-terra"
+SOL_CONTEXT_MODEL = "gpt-6.2-sol"
 TEXT_SERVICE_TIER = "priority"
 REVIEW_MODEL = "gpt-6.2-astra"
 DIARIZE_MODEL = "gpt-4o-transcribe-diarize"
@@ -29,9 +30,10 @@ def text_cost(inputs: int, outputs: int, cached: int = 0, model: str = TEXT_MODE
               service_tier: str | None = None) -> float:
     input_rate, cache_rate, output_rate = {
         TEXT_MODEL: (1, .05, 5),
+        SOL_CONTEXT_MODEL: (2, .10, 10),
         REVIEW_MODEL: (8, .4, 40),
     }.get(model, (2.5, .25, 15))
-    if model in {TEXT_MODEL, REVIEW_MODEL} and inputs > 272_000:
+    if model in {TEXT_MODEL, SOL_CONTEXT_MODEL, REVIEW_MODEL} and inputs > 272_000:
         input_rate *= 2
         cache_rate *= 2
         output_rate *= 1.5
