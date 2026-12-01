@@ -13,6 +13,10 @@ import { ReloadNotice } from './ReloadNotice.jsx';
 import { MediaPlayer } from './MediaPlayer.jsx';
 import { plier, surligner } from '../surlignage.jsx';
 import { launch, remoteFile } from '../fileQueue.js';
+import { interrompreReunion, useTranscriptions } from '../usePipeline.js';
+
+const INTERRUPTIBLE_STATUSES = ['en_attente', 'en_cours', 'a_finaliser'];
+const PROCESSING_STATUSES = [...INTERRUPTIBLE_STATUSES, 'finalisation'];
 
 /** Fiche d'une transcription : la lire, la corriger, la relancer.
  *
@@ -23,6 +27,7 @@ import { launch, remoteFile } from '../fileQueue.js';
 export function Detail({ jobId, recherche = '', surRetour, surRetraiter }) {
   const [fiche, setFiche] = useState(null);
   const [execution, setExecution] = useState(null);
+  const [stopping, setStopping] = useState(false);
   const [resuming, setResuming] = useState(false);
   const [resumeError, setResumeError] = useState(null);
   const [erreur, setErreur] = useState('');
@@ -36,6 +41,10 @@ export function Detail({ jobId, recherche = '', surRetour, surRetraiter }) {
   // le temps de le lire, et de le corriger.
   const [marque, setMarque] = useState(null);
   const [aCorriger, setACorriger] = useState(null);
+  const status = execution?.status ?? fiche?.status;
+  const processing = PROCESSING_STATUSES.includes(status);
+  const sendingHere = useTranscriptions().some((task) => task.jobId === jobId
+    && task.etat === 'traitement' && !task.envoiTermine && !task.erreur);
 
   /** Amène la transcription au mot douteux.
    *
@@ -113,18 +122,37 @@ export function Detail({ jobId, recherche = '', surRetour, surRetraiter }) {
   const refreshExecution = () => api.job(jobId).then((next) => { setExecution(next); return next; }).catch(() => {});
   useEffect(() => { recharger(); refreshExecution(); }, [jobId]);
   useEffect(() => {
-    if (!execution || ['termine', 'cancelled'].includes(execution.status)) return undefined;
-    const timer = setInterval(async () => {
+    if (!status || ['termine', 'cancelled', 'recovered'].includes(status)) return undefined;
+    let active = true;
+    let timer;
+    async function poll() {
       const next = await api.job(jobId).catch(() => null);
+      if (!active) return;
       if (next) {
         setExecution(next);
         if (next.status === 'termine' || next.status === 'cancelled') {
           setNote(''); recharger();
+          return;
         }
       }
-    }, 3000);
-    return () => clearInterval(timer);
-  }, [jobId, execution?.status]);
+      timer = setTimeout(poll, 3000);
+    }
+    timer = setTimeout(poll, 3000);
+    return () => { active = false; clearTimeout(timer); };
+  }, [jobId, status]);
+
+  const stop = async () => {
+    if (!window.confirm('Interrompre cette transcription ?')) return;
+    setStopping(true); setErreur('');
+    try {
+      await interrompreReunion(jobId);
+      surRetour();
+    } catch (error) {
+      setErreur(error.message);
+      await refreshExecution();
+      recharger();
+    } finally { setStopping(false); }
+  };
 
   const resume = async (index = null) => {
     setResuming(true); setResumeError(null); setErreur('');
@@ -155,7 +183,12 @@ export function Detail({ jobId, recherche = '', surRetour, surRetraiter }) {
 
       <h1 className="titre mt-3 text-[1.5rem] font-semibold">{fiche.title || fiche.filename}</h1>
       <p className="mt-1 text-ekn-sm text-ekn-text-muted">
-        {[fiche.filename, fiche.model, fiche.model ? usd(fiche.cost_usd) : ''].filter(Boolean).join(' · ')}
+        {[
+          processing && !fiche.title ? '' : fiche.filename,
+          processing && fiche.duration_seconds > 0 ? dureeLisible(fiche.duration_seconds) : '',
+          fiche.model,
+          !processing && fiche.model ? usd(fiche.cost_usd) : '',
+        ].filter(Boolean).join(' · ')}
       </p>
       <DateReunion
         jobId={jobId}
@@ -165,20 +198,25 @@ export function Detail({ jobId, recherche = '', surRetour, surRetraiter }) {
         surErreur={setErreur}
       />
 
-      <Erreur>{erreur}</Erreur>
+      <Erreur>{erreur || (status === 'erreur' ? execution?.error : '')}</Erreur>
       <ReloadNotice error={resumeError} compressing={resuming} />
-      {fiche.video?.presente && execution && !['termine', 'cancelled'].includes(execution.status)
+      {processing && (
+        <ProcessingProgress status={status} chunks={execution?.chunks ?? []} sendingHere={sendingHere}
+                            stopping={stopping} stopDisabled={resuming} onStop={stop} />
+      )}
+      {fiche.video?.presente && execution && !sendingHere
+        && !['termine', 'cancelled', 'finalisation'].includes(status)
         && !execution.chunks.some((chunk) => chunk.status === 'en_cours')
         && (execution.missing_chunks?.length > 0 || execution.status === 'a_finaliser') &&
         <div className="mt-4 flex flex-wrap items-center gap-3 text-ekn-sm">
-          <Bouton disabled={resuming} onClick={() => resume()}>{resuming ? 'Reprise…' : 'Reprendre'}</Bouton>
+          <Bouton disabled={resuming || stopping} onClick={() => resume()}>{resuming ? 'Reprise…' : 'Reprendre'}</Bouton>
           <span className="text-ekn-text-muted">Les parties déjà transcrites sont conservées.</span>
         </div>}
       {note ? <p className="mt-4 text-ekn-sm text-ekn-tone-success">{note}</p> : null}
 
       <div className="mt-8 grid gap-10 lg:grid-cols-[minmax(0,1fr)_20rem]">
         <div>
-          <div className="flex items-center justify-between gap-3">
+          {(!processing || fiche.segments.length > 0) && <div className="flex items-center justify-between gap-3">
             <h2 className="titre text-[1.0625rem] font-medium">Transcription</h2>
             <div className="flex flex-wrap gap-2">
               {fiche.segments.length ? (
@@ -194,10 +232,10 @@ export function Detail({ jobId, recherche = '', surRetour, surRetraiter }) {
               <Relecture fiche={fiche} jobId={jobId} surMaj={recharger} surNote={setNote} surErreur={setErreur} />
               <Copier texte={fiche.transcript} />
             </div>
-          </div>
+          </div>}
           <Video jobId={jobId} video={fiche.video} filename={fiche.filename} surMaj={recharger}
                  parts={fiche.audio_parts} duree={fiche.duration_seconds} meetingDate={fiche.meeting_date}
-                 lecteur={lecteur} surTemps={setEcoute} />
+                 lecteur={lecteur} surTemps={setEcoute} processing={processing} />
           {trouver ? (
             <div className="mt-3 flex items-center gap-2 rounded-lg border border-bord bg-ekn-field px-3 py-1.5">
               <input
@@ -228,12 +266,14 @@ export function Detail({ jobId, recherche = '', surRetour, surRetraiter }) {
                       className="rounded px-1.5 text-[1.125rem] leading-none text-ekn-text-muted hover:bg-papier hover:text-ekn-text">×</button>
             </div>
           ) : null}
-          <div className="verre mt-3 max-h-[34rem] overflow-y-auto rounded-xl">
+          {(!processing || fiche.segments.length > 0) && <div className="verre mt-3 max-h-[34rem] overflow-y-auto rounded-xl">
             {fiche.segments.length === 0 ? (
               fiche.reprocessable && fiche.video?.presente && (fiche.status === 'cancelled' || !execution?.chunks.length) ? (
                 <Retraiter fiche={fiche} jobId={jobId} surRetraiter={surRetraiter} />
               ) : (
-                <p className="px-4 py-6 text-ekn-text-muted">Pas encore de segment.</p>
+                <p className="px-4 py-6 text-ekn-text-muted">
+                  {status === 'cancelled' ? 'Transcription interrompue.' : 'Pas encore de segment.'}
+                </p>
               )
             ) : (
               <ol>
@@ -279,7 +319,7 @@ export function Detail({ jobId, recherche = '', surRetour, surRetraiter }) {
                 ))}
               </ol>
             )}
-          </div>
+          </div>}
           <Versions
             versions={fiche.previous_versions}
             jobId={jobId}
@@ -299,10 +339,50 @@ export function Detail({ jobId, recherche = '', surRetour, surRetraiter }) {
             surCorriger={(mot) => setACorriger({ mot, fois: Date.now() })}
           />
           </>}
-          <Fenetres vue={execution} canResume={Boolean(fiche.video?.presente) && fiche.status !== 'cancelled'} busy={resuming} onRestart={resume} />
+          <Fenetres vue={execution} processing={processing}
+                    canResume={Boolean(fiche.video?.presente) && !processing && status !== 'cancelled'}
+                    busy={resuming || stopping} onRestart={resume} />
           <Odoo fiche={fiche} jobId={jobId} surMaj={recharger} surNote={setNote} surErreur={setErreur} />
         </aside>
       </div>
+    </section>
+  );
+}
+
+function ProcessingProgress({ status, chunks, sendingHere, stopping, stopDisabled, onStop }) {
+  const completed = chunks.filter((chunk) => chunk.status === 'termine').length;
+  const total = chunks.length;
+  const phase = {
+    en_attente: 'En attente de l’audio…',
+    en_cours: 'Transcription de l’audio…',
+    a_finaliser: 'En attente de la finalisation.',
+    finalisation: 'Assemblage de la transcription…',
+  }[status];
+  return (
+    <section className="verre mt-5 rounded-xl p-4" aria-labelledby="job-progress-title">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 id="job-progress-title" className="titre font-medium">Avancement de la transcription</h2>
+          <p role="status" className="mt-1 text-ekn-sm text-ekn-text-muted">
+            {sendingHere ? 'Envoi de l’audio…' : phase}
+          </p>
+        </div>
+        {INTERRUPTIBLE_STATUSES.includes(status) && (
+          <Bouton variante="discret" className="ekn-button--compact" disabled={stopping || stopDisabled}
+                  onClick={onStop}>{stopping ? 'Interruption…' : 'Interrompre'}</Bouton>
+        )}
+      </div>
+      {total > 0 && (
+        <div className="mt-3">
+          <div className="h-1.5 overflow-hidden rounded-full bg-bord" role="progressbar"
+               aria-label="Parties transcrites" aria-valuemin={0} aria-valuemax={total} aria-valuenow={completed}>
+            <div className="h-full rounded-full bg-turquoise" style={{ width: `${completed / total * 100}%` }} />
+          </div>
+          <p className="mt-1 text-ekn-sm tabular-nums text-ekn-text-muted">
+            {completed} / {total} {total === 1 ? 'partie transcrite' : 'parties transcrites'}
+          </p>
+        </div>
+      )}
     </section>
   );
 }
@@ -411,7 +491,7 @@ const DEBIT_LOURD = 1_000_000;
 // Sans durée, seule la taille parle : une heure compressée pèse ~150 Mo.
 const TAILLE_LOURDE = 200 * 1024 * 1024;
 
-function Video({ jobId, video, filename, duree, parts, meetingDate, surMaj, lecteur, surTemps }) {
+function Video({ jobId, video, filename, duree, parts, meetingDate, surMaj, lecteur, surTemps, processing }) {
   const audio = AUDIO.test(filename || '');
   const tache = useArchivage(jobId);
   const [etape, setEtape] = useState('repos'); // repos → question → lecture | allegement
@@ -435,6 +515,7 @@ function Video({ jobId, video, filename, duree, parts, meetingDate, surMaj, lect
     );
   }
   if (!video?.presente) {
+    if (processing) return null;
     return (
       <div className="mt-3">
         {video?.en_cours ? (
@@ -896,14 +977,16 @@ function Termes({ fiche, jobId, surMaj, surNote, surErreur, aCorriger }) {
  *  Sur une réunion de huit fenêtres dont trois ont échoué, relancer les
  *  cinq bonnes serait les repayer pour rien.
  */
-function Fenetres({ vue, canResume, busy, onRestart }) {
+function Fenetres({ vue, processing, canResume, busy, onRestart }) {
   if (!vue || vue.chunks.length <= 1) return null;
   return <details className="text-ekn-sm">
     <summary className="cursor-pointer text-ekn-text-muted">Détails du traitement</summary>
     <ul className="mt-3 divide-y divide-bord/60">
       {vue.chunks.map((chunk) => <li key={chunk.index} className="flex items-center gap-3 py-2">
         <span className="w-12 shrink-0 tabular-nums text-ekn-text-muted">{horodatage(chunk.start)}</span>
-        <span className="flex-1 text-ekn-text-muted">{{ termine: 'Transcrite', erreur: 'À reprendre', attendu: 'À reprendre', en_cours: 'En cours' }[chunk.status] || chunk.status}</span>
+        <span className="flex-1 text-ekn-text-muted">{{
+          termine: 'Transcrite', erreur: 'À reprendre', attendu: processing ? 'En attente' : 'À reprendre', en_cours: 'En cours',
+        }[chunk.status] || chunk.status}</span>
         {canResume && chunk.status !== 'en_cours' && <button className="ekn-link" disabled={busy}
           aria-label={`Refaire la partie à ${horodatage(chunk.start)}`} onClick={() => onRestart(chunk.index)}>Refaire</button>}
       </li>)}
