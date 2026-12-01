@@ -176,3 +176,41 @@ class OpenAIInvestigationTest(unittest.TestCase):
         self.assertIn({"type": "reasoning", "id": "r1", "encrypted_content": "test"}, requests[1]["input"])
         self.assertTrue(any(m.get("type") == "function_call_output" and m["call_id"] == "call_one"
                             for m in requests[1]["input"]))
+
+
+class OpenAIContextConnectionTest(unittest.TestCase):
+    def test_connections_send_only_new_items_in_each_investigation(self):
+        from app.openai_context import SOL_CONTEXT_MODEL, SolContextConnection
+
+        def response(response_id, output):
+            return json.dumps({"type": "response.completed", "response": {
+                "id": response_id, "service_tier": "fast", "output": output,
+                "usage": {"input_tokens": 100, "output_tokens": 10,
+                          "input_tokens_details": {"cached_tokens": 40}},
+            }})
+
+        from unittest.mock import Mock
+        ws = Mock()
+        ws.recv.side_effect = [
+            response("first", [{"type": "function_call", "call_id": "find"}]),
+            response("second", []),
+            response("confirmation", []),
+        ]
+        first_input = [{"role": "user", "content": "Atelier"}]
+        tool_output = {"type": "function_call_output", "call_id": "find", "output": "Dossier"}
+        with patch("app.openai_context.connect", return_value=ws) as connect:
+            with SolContextConnection("test") as session:
+                investigate = session.investigator()
+                output, usage = investigate(first_input, "Recherche", [])
+                investigate([*first_input, *output, tool_output], "Recherche", [])
+                session.investigator()(first_input, "Confirmation", [])
+            self.assertEqual(connect.call_count, 1)
+        requests = [json.loads(call.args[0]) for call in ws.send.call_args_list]
+        self.assertEqual(requests[1]["previous_response_id"], "first")
+        self.assertEqual(requests[1]["input"], [tool_output])
+        self.assertNotIn("previous_response_id", requests[2])
+        self.assertEqual(requests[2]["input"], first_input)
+        self.assertTrue(all(not r["store"] and r["model"] == SOL_CONTEXT_MODEL for r in requests))
+        self.assertEqual(usage.cost_usd, .000448)
+        self.assertEqual(session.usage.output_tokens, 30)
+        ws.close.assert_called_once()

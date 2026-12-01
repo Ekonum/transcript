@@ -74,6 +74,7 @@ from .recovery import register_recovery_routes
 from .stockage import MORCEAU, PORTEE as PORTEE_DRIVE, DriveStockage, StockageIndisponible
 from .enqueteur import MODELE_ENQUETE, Conclusion, enqueter, enqueter_confirme
 from .sonde import FENETRE_SECONDES, identifier
+from .openai_context import SolContextConnection
 from .openai_text import CONTEXT_AUDIO_MODEL, DIARIZE_MODEL, REVIEW_MODEL, TEXT_MODEL, OpenAITextClient, text_cost
 from .openai_review import IncompleteReview, review_window
 from .settings import Settings
@@ -1921,6 +1922,18 @@ def create_app(
         return {"message_id": message_id, "model": payload.model,
                 "record_id": payload.record_id}
 
+    def _context_sol(api_key, step, run_sol, run_terra):
+        sol = SolContextConnection(api_key)
+        try:
+            with sol:
+                return run_sol(sol), 0.0
+        except CloudTranscriptionError:
+            log.warning("Contexte OpenAI : reprise avec Terra pour %s.", step)
+        if sol.usage.input_tokens or sol.usage.output_tokens:
+            db.add_api_usage(job_id=None, provider="openai", step=f"{step}_repli",
+                             **sol.usage.to_dict())
+        return run_terra(), sol.usage.cost_usd
+
     @app.post("/api/probe")
     async def sonder(
         request: Request, moment: str = "", owner_id: int = Depends(current_user)
@@ -1953,13 +1966,27 @@ def create_app(
                 chemin.write_bytes(corps)
 
                 def listen():
-                    return identifier(str(chemin), api_key=context_keys.get(),
-                                      **({"model_id": TEXT_MODEL} if openai_context else {}))
+                    api_key = context_keys.get()
+                    retry_cost = 0.0
+
+                    def analyze(instructions, data, schema):
+                        nonlocal retry_cost
+                        result, retry_cost = _context_sol(
+                            api_key, "sonde_identification",
+                            lambda sol: sol.structured(instructions, data, schema),
+                            lambda: OpenAITextClient(api_key).structured(instructions, data, schema),
+                        )
+                        return result
+
+                    options = {"model_id": TEXT_MODEL} if openai_context else {}
+                    if openai_context and config.openai_context_sol_fast:
+                        options["structured"] = analyze
+                    return identifier(str(chemin), api_key=api_key, **options), retry_cost
 
                 if instant is None:
-                    indices = await asyncio.to_thread(listen)
+                    indices, listen_retry_cost = await asyncio.to_thread(listen)
                 else:
-                    indices, agenda_hint = await asyncio.gather(
+                    (indices, listen_retry_cost), agenda_hint = await asyncio.gather(
                         asyncio.to_thread(listen),
                         asyncio.to_thread(_agenda_enquete, owner_id, instant),
                     )
@@ -2004,7 +2031,8 @@ def create_app(
             # Guider la recherche n'a de sens qu'avec une clé Odoo : sans
             # elle, l'interface ne le propose pas.
             "odoo": odoo_configure(owner_id),
-            "cost_usd": round(indices.usage.cost_usd + enquete.usage.cost_usd, 6),
+            "cost_usd": round(indices.usage.cost_usd + listen_retry_cost
+                              + enquete.usage.cost_usd + enquete.retry_cost_usd, 6),
             "investigation": {
                 **enquete.to_dict(),
                 # L'interface n'a pas à connaître le seuil : elle a
@@ -2072,7 +2100,7 @@ def create_app(
             ),
             "candidates": propositions,
             "trace": enquete.journal,
-            "cost_usd": round(enquete.usage.cost_usd, 6),
+            "cost_usd": round(enquete.usage.cost_usd + enquete.retry_cost_usd, 6),
         }
 
     def odoo_configure(owner_id: int) -> bool:
@@ -2115,22 +2143,28 @@ def create_app(
             return Conclusion(raison="Aucune clé API Odoo personnelle.")
         guidee = bool(echanges)
         try:
-            return (enqueter if guidee else enqueter_confirme)(
-                indices if isinstance(indices, dict) else indices.to_dict(),
-                chercher=lambda terme, modeles: passerelle.search_records(
-                    terme, modeles=modeles
-                ),
-                lire=cache(passerelle.resume_dossier),
-                # L'agenda du moment de l'enregistrement : une réunion
-                # inscrite à cette heure-là pointe souvent déjà le
-                # dossier, et c'est le signal le plus fiable.
-                agenda=lambda: passerelle.meetings(
-                    near=_instant(moment), window_hours=3.0
-                ),
-                api_key=(openai_keys if openai_context else keys).get(),
-                **({"model_id": TEXT_MODEL, "agenda_hint": agenda_hint} if openai_context else {}),
-                **({"echanges": echanges, "ecartes": ecartes} if guidee else {}),
-            )
+            run = enqueter if guidee else enqueter_confirme
+            api_key = (openai_keys if openai_context else keys).get()
+            options = {
+                "chercher": lambda terme, modeles: passerelle.search_records(terme, modeles=modeles),
+                "lire": cache(passerelle.resume_dossier),
+                "agenda": lambda: passerelle.meetings(near=_instant(moment), window_hours=3.0),
+                "api_key": api_key,
+            }
+            if openai_context:
+                options.update(model_id=TEXT_MODEL, agenda_hint=agenda_hint)
+            if guidee:
+                options.update(echanges=echanges, ecartes=ecartes)
+            donnees = indices if isinstance(indices, dict) else indices.to_dict()
+            if openai_context and config.openai_context_sol_fast:
+                conclusion, retry_cost = _context_sol(
+                    api_key, "sonde_enquete_guidee" if guidee else "sonde_enquete",
+                    lambda sol: run(donnees, investigation_factory=sol.investigator, **options),
+                    lambda: run(donnees, **options),
+                )
+                conclusion.retry_cost_usd = retry_cost
+                return conclusion
+            return run(donnees, **options)
         except (CloudTranscriptionError, SecretError) as exc:
             log.warning("enquête impossible : %s", exc)
             return Conclusion(raison=f"Enquête impossible : {exc}")
