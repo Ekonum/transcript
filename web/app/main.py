@@ -25,7 +25,9 @@ import os
 import time
 import unicodedata
 from datetime import datetime, timezone
+from functools import cache
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Request, status
@@ -1939,22 +1941,31 @@ def create_app(
                 "Fenêtre trop lourde pour une sonde : cinq minutes suffisent.",
             )
 
-        chemin = config.chunk_dir / f"sonde{owner_id}_{int(time.time()*1000)}{CHUNK_SUFFIX}"
         _, openai_context = engine_selection()
         context_keys = openai_keys if openai_context else keys
         context_provider = "openai" if openai_context else "gemini"
         investigation_model = TEXT_MODEL if openai_context else MODELE_ENQUETE
-        chemin.write_bytes(corps)
+        instant = _instant(moment) if openai_context else None
+        agenda_hint = None
         try:
-            indices = await asyncio.to_thread(
-                identifier, str(chemin), api_key=context_keys.get(),
-                **({"model_id": TEXT_MODEL} if openai_context else {})
-            )
+            with TemporaryDirectory(prefix="sonde-", dir=config.chunk_dir) as folder:
+                chemin = Path(folder) / f"audio{CHUNK_SUFFIX}"
+                chemin.write_bytes(corps)
+
+                def listen():
+                    return identifier(str(chemin), api_key=context_keys.get(),
+                                      **({"model_id": TEXT_MODEL} if openai_context else {}))
+
+                if instant is None:
+                    indices = await asyncio.to_thread(listen)
+                else:
+                    indices, agenda_hint = await asyncio.gather(
+                        asyncio.to_thread(listen),
+                        asyncio.to_thread(_agenda_enquete, owner_id, instant),
+                    )
         except (CloudTranscriptionError, SecretError) as exc:
             log.warning("sonde en échec : %s", exc)
             raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc)) from exc
-        finally:
-            _discard(chemin)
 
         db.add_api_usage(
             job_id=None,
@@ -1969,7 +1980,9 @@ def create_app(
         # L'enquête coûte du jugement, pas de l'audio : on la mène dans
         # un fil pour ne pas bloquer la boucle d'événements pendant ses
         # allers-retours avec Odoo.
-        enquete = await asyncio.to_thread(_enqueter, owner_id, indices, moment, openai_context=openai_context)
+        enquete = await asyncio.to_thread(
+            _enqueter, owner_id, indices, moment, openai_context=openai_context, agenda_hint=agenda_hint,
+        )
         db.add_api_usage(
             job_id=None,
             provider=context_provider,
@@ -1980,6 +1993,12 @@ def create_app(
             cost_usd=enquete.usage.cost_usd,
         )
 
+        if enquete.dossier:
+            candidates = [enquete.dossier, *enquete.autres]
+        else:
+            candidates = await asyncio.to_thread(
+                _candidats, owner_id, indices.groupes_de_recherche(config.sonde_ignore),
+            )
         return {
             "clues": indices.to_dict(),
             # Guider la recherche n'a de sens qu'avec une clé Odoo : sans
@@ -1999,11 +2018,7 @@ def create_app(
             # renonce, pour que la personne ait quand même une liste.
             # Le retenu d'abord, ses alternatives ensuite : se corriger
             # doit coûter un clic, pas une nouvelle enquête.
-            "candidates": (
-                [enquete.dossier, *enquete.autres] if enquete.dossier else _candidats(
-                    owner_id, indices.groupes_de_recherche(config.sonde_ignore)
-                )
-            ),
+            "candidates": candidates,
         }
 
     @app.post("/api/odoo/investigate")
@@ -2066,6 +2081,17 @@ def create_app(
         except CoffreIndisponible:
             return False
 
+    def _agenda_enquete(owner_id: int, instant: datetime) -> dict | None:
+        hint: dict[str, Any] = {"heure_enregistrement_utc": instant.astimezone(timezone.utc).isoformat()}
+        try:
+            passerelle = odoo_pour(owner_id)
+            if not passerelle.configured:
+                return None
+            hint["reunions"] = passerelle.meetings(near=instant, window_hours=3.0)
+        except (CoffreIndisponible, OdooUnavailable):
+            hint["indisponible"] = True
+        return hint
+
     def _enqueter(
         owner_id: int,
         indices,
@@ -2074,6 +2100,7 @@ def create_app(
         openai_context: bool,
         echanges: list[dict] | None = None,
         ecartes: list[dict] | None = None,
+        agenda_hint: dict | None = None,
     ) -> Conclusion:
         """Mène l'enquête avec la clé Odoo de la personne, ou renonce.
 
@@ -2093,7 +2120,7 @@ def create_app(
                 chercher=lambda terme, modeles: passerelle.search_records(
                     terme, modeles=modeles
                 ),
-                lire=passerelle.resume_dossier,
+                lire=cache(passerelle.resume_dossier),
                 # L'agenda du moment de l'enregistrement : une réunion
                 # inscrite à cette heure-là pointe souvent déjà le
                 # dossier, et c'est le signal le plus fiable.
@@ -2101,7 +2128,7 @@ def create_app(
                     near=_instant(moment), window_hours=3.0
                 ),
                 api_key=(openai_keys if openai_context else keys).get(),
-                **({"model_id": TEXT_MODEL} if openai_context else {}),
+                **({"model_id": TEXT_MODEL, "agenda_hint": agenda_hint} if openai_context else {}),
                 **({"echanges": echanges, "ecartes": ecartes} if guidee else {}),
             )
         except (CloudTranscriptionError, SecretError) as exc:
