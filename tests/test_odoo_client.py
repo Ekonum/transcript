@@ -464,6 +464,20 @@ class ChatterHelpersTest(unittest.TestCase):
         self.assertNotIn("Robin Izaak", terms)
         self.assertFalse([t for t in terms if "None" in t])
 
+    def test_pasted_fields_do_not_glue_terms_or_null_values(self):
+        body = _html_to_text(
+            "<p>Projets, Audit, Étape, Email, Envoyer"
+            "<br>None<b>Camille</b><i>Chef</i>"
+            "<br><strong>ALVÉOLE</strong><i>Nom</i>"
+            "<br>ALVÉOLE<b>S00994</b>"
+            "<br>Atelier&#160;Mercure, P<strong>eppol</strong></p>"
+        )
+        self.assertIn("Camille | Chef", body)
+        self.assertIn("ALVÉOLE | Nom", body)
+        self.assertIn("ALVÉOLE | S00994", body)
+        terms = extract_odoo_glossary_candidates({"body": body}, [])
+        self.assertEqual(terms, ["Camille", "ALVÉOLE", "Atelier Mercure", "Peppol"])
+
     def test_html_to_text_handles_none_and_blank(self):
         self.assertEqual(_html_to_text(""), "")
         self.assertEqual(_html_to_text(None), "")  # type: ignore[arg-type]
@@ -779,6 +793,14 @@ class ExtractOdooGlossaryCandidatesTest(unittest.TestCase):
         terms = extract_odoo_glossary_candidates(primary, [])
         self.assertIn("Acritec", terms)
         self.assertFalse([t for t in terms if "\n" in t])
+
+    def test_does_not_combine_separate_notes_or_their_subjects(self):
+        primary = {"chatter": [
+            {"body": "Peppol", "subject": "Chorus Pro"},
+            {"body": "Atelier Mercure"},
+        ]}
+        self.assertEqual(extract_odoo_glossary_candidates(primary, []),
+                         ["Peppol", "Chorus Pro", "Atelier Mercure"])
 
     def test_keeps_a_structural_name_written_lowercase_elsewhere(self):
         primary = {
