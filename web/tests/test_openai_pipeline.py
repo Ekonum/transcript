@@ -91,6 +91,25 @@ class OpenAIWebTest(unittest.TestCase):
 
 
 class OpenAIInvestigationTest(unittest.TestCase):
+    def test_prefetched_agenda_reaches_the_first_call_with_recording_time(self):
+        from app.enqueteur import enqueter
+        from app.openai_text import TEXT_MODEL
+
+        agenda_hint = {"heure_enregistrement_utc": "2026-12-01T08:30:00+00:00",
+                       "reunions": [{"name": "Atelier fictif", "resource_id": 41}]}
+        output = [{"type": "function_call", "name": "conclure", "call_id": "result",
+                   "arguments": json.dumps({"confiance": "aucune", "raison": "Indices insuffisants."})}]
+        with patch("app.enqueteur.OpenAITextClient") as factory:
+            client = factory.return_value
+            client.investigate.return_value = (output, CloudUsage())
+            conclusion = enqueter({}, chercher=lambda *_: [], lire=lambda *_: {},
+                                  api_key="test", model_id=TEXT_MODEL, agenda_hint=agenda_hint)
+        messages, _, tools = client.investigate.call_args.args
+        self.assertIn("2026-12-01T08:30:00+00:00", messages[1]["content"])
+        self.assertIn("Atelier fictif", messages[1]["content"])
+        self.assertNotIn("agenda", [tool["name"] for tool in tools])
+        self.assertEqual(conclusion.confiance, "aucune")
+
     def test_context_metadata_prices_the_service_tier_actually_used(self):
         from app.openai_text import OpenAITextClient, TEXT_MODEL, TEXT_SERVICE_TIER
 

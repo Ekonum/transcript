@@ -1,12 +1,15 @@
 """The saved engine is a team setting with server-side authorization."""
 
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
 from .test_api import _Client, _settings
 from app.db import Database
+from app.enqueteur import Conclusion
 from app.main import SESSION_COOKIE, create_app
 from app.openai_text import DIARIZE_MODEL, TEXT_MODEL
 from app.secrets import SecretError
@@ -131,7 +134,48 @@ class TranscriptionSettingsTest(TestCase):
             self.assertEqual(back["context_provider"], "gemini")
 
     def test_openai_is_the_default_for_context_outside_tests(self):
-        from dataclasses import replace
         self.settings = replace(self.settings, context_default="openai")
         with self.client() as client:
             self.assertEqual(client.get(self.route, headers=self.admin).json()["context_provider"], "openai")
+
+    def test_probe_fetches_the_requesting_users_agenda_during_the_audio_probe(self):
+        self.settings = replace(self.settings, context_default="openai")
+        db = Database(self.settings.db_path)
+        owner = db.user_id_for_email("member@example.test")
+        listening, calendar_started = Event(), Event()
+        meeting = {"name": "Atelier fictif", "resource_model": "project.task", "resource_id": 41}
+        record = {"model": "project.task", "id": 41, "name": "Atelier fictif"}
+
+        def listen(path, **_):
+            listening.set()
+            self.assertTrue(calendar_started.wait(4))
+            self.assertEqual(Path(path).read_bytes(), b"audio")
+            return Indices(organisations=["Atelier fictif"])
+
+        def meetings(**_):
+            calendar_started.set()
+            self.assertTrue(listening.wait(4))
+            return [meeting]
+
+        gateway = Mock(configured=True)
+        gateway.meetings.side_effect = meetings
+        gateway.resume_dossier.return_value = record
+        gateway_for_owner = Mock(return_value=gateway)
+
+        def conclude(_, *, agenda_hint, lire, **kwargs):
+            self.assertEqual(agenda_hint, {"heure_enregistrement_utc": "2026-12-01T08:30:00+00:00",
+                                          "reunions": [meeting]})
+            self.assertEqual(lire("project.task", 41), record)
+            self.assertEqual(lire("project.task", 41), record)
+            return Conclusion(dossier=record, confiance="probable")
+
+        with (self.client(database=db, odoo_factory=gateway_for_owner) as client,
+              patch("app.main.identifier", side_effect=listen),
+              patch("app.main.enqueter_confirme", side_effect=conclude)):
+            response = client.post("/api/probe", params={"moment": "2026-12-01T09:30:00+01:00"},
+                                   headers=self.member, content=b"audio")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["investigation"]["record"], record)
+        gateway.meetings.assert_called_once()
+        gateway.resume_dossier.assert_called_once_with("project.task", 41)
+        self.assertTrue(all(call.args == (owner,) for call in gateway_for_owner.call_args_list))

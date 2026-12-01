@@ -25,6 +25,7 @@ from typing import Any
 from odoo_client import (
     OdooConfig,
     OdooError,
+    _html_to_text,
     extract_company_name_from_pack,
     fetch_related_context_pack,
     search_meeting_events,
@@ -223,11 +224,19 @@ class OdooGateway:
         champs = [champ, "write_date"]
         if modele != "project.project":
             champs.append("partner_id")
+        if modele in {"crm.lead", "project.project", "project.task"}:
+            champs.append("description")
         try:
             lignes = _json2_call(
                 self._config(), modele, "read",
                 {"ids": [int(record_id)], "fields": champs},
             )
+        except OdooError as exc:
+            raise OdooUnavailable(_lisible(exc, self._database)) from exc
+        if not lignes:
+            raise OdooUnavailable(f"Dossier {modele} {record_id} introuvable.")
+
+        try:
             messages = _json2_call(
                 self._config(), "mail.message", "search_read",
                 {
@@ -237,12 +246,8 @@ class OdooGateway:
                     "order": "date desc",
                 },
             )
-        except OdooError as exc:
-            raise OdooUnavailable(_lisible(exc, self._database)) from exc
-        if not lignes:
-            raise OdooUnavailable(f"Dossier {modele} {record_id} introuvable.")
-
-        from odoo_client import _html_to_text
+        except OdooError:
+            messages = []
 
         ligne = lignes[0]
         return {
@@ -252,6 +257,7 @@ class OdooGateway:
             "partner": (ligne.get("partner_id") or [None, ""])[1]
             if isinstance(ligne.get("partner_id"), list) else "",
             "updated": (ligne.get("write_date") or "")[:10],
+            "description": _html_to_text(ligne.get("description") or "")[:400],
             "chatter": [
                 {
                     "date": (m.get("date") or "")[:10],
