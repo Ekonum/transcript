@@ -72,6 +72,13 @@ Tes tours sont comptés : on te dit combien il t'en reste. Conclus avec
 personne choisira. Une erreur de liaison dépose la transcription chez
 un autre client, c'est le pire résultat possible."""
 
+OPENAI_SYSTEM_PROMPT = SYSTEME + (
+    "\nSi un dossier lu correspond concrètement au sujet, tu peux le proposer "
+    "avec la confiance « probable » pour validation humaine, même si l’agenda "
+    "est vide ou contradictoire. Réserve « certaine » aux indices concordants et "
+    "« aucune » aux cas sans correspondance concrète. Un nom seul ne suffit pas."
+)
+
 OUTILS = [
     {
         "name": "agenda",
@@ -264,8 +271,12 @@ def enqueter(
             })
         if use_openai:
             if dernier:
-                messages.append({"role": "user", "content": contents[-1]["parts"][0]["text"]})
-            output, cost = client.investigate(messages, SYSTEME, outils)
+                messages.append({
+                    "role": "user",
+                    "content": "Dernier tour : conclus avec les preuves disponibles. "
+                               "Un dossier plausible reste une suggestion à valider.",
+                })
+            output, cost = client.investigate(messages, OPENAI_SYSTEM_PROMPT, outils)
             usage.add(cost)
             messages.extend(output)
             try:

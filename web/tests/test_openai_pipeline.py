@@ -91,9 +91,37 @@ class OpenAIWebTest(unittest.TestCase):
 
 
 class OpenAIInvestigationTest(unittest.TestCase):
+    def test_context_metadata_prices_the_service_tier_actually_used(self):
+        from app.openai_text import OpenAITextClient, TEXT_MODEL, TEXT_SERVICE_TIER
+
+        class Response(BytesIO):
+            headers = {}
+
+        for tier, expected_cost in (("fast", .000224), ("default", .000112)):
+            with self.subTest(tier=tier):
+                def opener(request, timeout=None):
+                    self.assertTrue(request.full_url.endswith("/v1/chat/completions"))
+                    body = json.loads(request.data)
+                    self.assertEqual(body["model"], TEXT_MODEL)
+                    self.assertEqual(body["service_tier"], TEXT_SERVICE_TIER)
+                    self.assertFalse(body["store"])
+                    return Response(json.dumps({
+                        "choices": [{"finish_reason": "stop", "message": {"content": "{\"title\": \"Atelier\"}"}}],
+                        "service_tier": tier,
+                        "usage": {"prompt_tokens": 100, "completion_tokens": 10,
+                                  "prompt_tokens_details": {"cached_tokens": 40}},
+                    }).encode())
+
+                data, usage = OpenAITextClient("test", opener=opener).structured(
+                    "Donne le titre.", "Atelier de formation",
+                    {"type": "OBJECT", "properties": {"title": {"type": "STRING"}}},
+                )
+                self.assertEqual(data["title"], "Atelier")
+                self.assertEqual(usage.cost_usd, expected_cost)
+
     def test_readonly_tool_roundtrip_preserves_reasoning_and_call_id(self):
         from app.enqueteur import enqueter
-        from app.openai_text import TEXT_MODEL
+        from app.openai_text import TEXT_MODEL, TEXT_SERVICE_TIER
 
         requests = []
         def opener(request, timeout=None):
@@ -109,6 +137,7 @@ class OpenAIInvestigationTest(unittest.TestCase):
                 output = [{"type": "function_call", "name": "conclure", "call_id": "call_two",
                            "arguments": json.dumps({"confiance": "aucune", "raison": "Aucun dossier."})}]
             obj = {"status": "completed", "output": output,
+                   "service_tier": "fast",
                    "usage": {"input_tokens": 100, "output_tokens": 10}}
             return Response(obj)
 
@@ -121,6 +150,9 @@ class OpenAIInvestigationTest(unittest.TestCase):
                               api_key="test", model_id=TEXT_MODEL, opener=opener, tours_max=2)
         self.assertEqual(conclusion.confiance, "aucune")
         self.assertEqual(conclusion.usage.input_tokens, 200)
+        self.assertAlmostEqual(conclusion.usage.cost_usd, .0006)
+        self.assertTrue(all(r["model"] == TEXT_MODEL and r["service_tier"] == TEXT_SERVICE_TIER
+                            for r in requests))
         self.assertFalse(requests[1]["store"])
         self.assertIn({"type": "reasoning", "id": "r1", "encrypted_content": "test"}, requests[1]["input"])
         self.assertTrue(any(m.get("type") == "function_call_output" and m["call_id"] == "call_one"
