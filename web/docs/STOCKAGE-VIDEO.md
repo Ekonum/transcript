@@ -69,44 +69,20 @@ web/bin/provisionner_gcs.sh "$PROJECT" "$ARCHIVE_ACCOUNT" "$BUCKET" "$REGION"
 
 Le script vérifie le compte dédié et la facturation. L’activer côté serveur demande les deux variables `EKOVIDEO_GCS_BUCKET` et `EKOVIDEO_GCS_SERVICE_ACCOUNT`. Une configuration qui tenterait d’emprunter le compte Drive pour Cloud Storage est refusée avant tout accès à Google.
 
-Une fois le pilote activé :
+Pendant le pilote, les nouveaux enregistrements continuent d’arriver dans le Drive partagé. La lecture passe par l’URL habituelle de Transcript quel que soit le fournisseur. Les fichiers d’origine d’un Drive personnel ou tiers restent en dehors du lot. Une récupération Meet explicitement demandée continue de créer sa copie dans le Drive partagé.
 
-- tout envoi neuf va dans GCS (archive du navigateur, pièce jointe, téléphone) ;
-- un envoi Drive commencé avant la bascule va au bout chez Drive ;
-- chaque vidéo se lit et s'efface là où elle est. L'identifiant le dit : `gs:<objet>`
-  pour GCS, l'identifiant Drive sinon ;
-- la récupération des Meet copie toujours dans le Drive partagé, ce qui est instantané
-  parce que Google copie chez lui ; la migration les emmène ensuite. Sans Drive partagé
-  (`EKOVIDEO_VIDEO_DOSSIER` vide), le serveur relaie la copie vers GCS, ce qui prend le
-  temps du fichier.
+### Piloter une copie
 
-### Migrer l'existant
+Identifier les numéros de réunions professionnelles validées, puis vérifier le nombre et le poids des candidates dans l’environnement Transcript. Utiliser uniquement des numéros choisis.
 
 ```bash
-ssh server-casaos "sudo docker exec transcript python -m web.app.migration_gcs"
-# → N vidéos dans Drive, X Go. Simulation.
-ssh server-casaos "sudo docker exec transcript python -m web.app.migration_gcs --apply"
-# une semaine plus tard, les copies ayant fait leurs preuves :
-ssh server-casaos "sudo docker exec transcript python -m web.app.migration_gcs --purge-drive"
+python -m web.app.migration_gcs
+python -m web.app.migration_gcs --job "$JOB_ID"
+python -m web.app.migration_gcs --apply --job "$JOB_ID"
 ```
 
-Pour chaque vidéo, le serveur lit Drive et écrit GCS morceau par morceau, sans rien poser
-sur le disque. Google ne sait pas copier de l'un à l'autre. La copie est vérifiée deux
-fois : contre le MD5 de Drive pendant le passage, puis contre celui que GCS dit avoir reçu.
-La réunion ne bascule que si personne n'a changé sa vidéo entre-temps ; sinon la copie est
-retirée. Une commande interrompue reprend où elle en était, et `--limit N` permet d'y aller
-par lots. La table `storage_migrations` garde la trace de chaque bascule et de
-l'effacement de l'original Drive, que `--purge-drive` ne fait qu'après 7 jours (`--days`).
+La commande sans action compte les références locales actives, complètes et hors corbeille. Avant le premier octet transféré, la copie contrôle le dossier parent dans le Drive partagé configuré, le type vidéo, la taille et la présence d’une empreinte Drive. Elle vérifie ensuite les octets et l’empreinte obtenue de Cloud Storage. Si la vidéo a été remplacée ou mise à la corbeille pendant l’opération, la référence Drive reste en place. Une copie déjà basculée est ignorée à la reprise.
 
-La commande n'affiche que des numéros de réunion, des tailles et des durées, jamais un nom
-de fichier ni un contenu.
+Vérifier sur chaque réunion pilote la lecture et le déplacement dans la vidéo, la fiche Odoo et sa note. La table `storage_migrations` conserve l’original Drive pour le retour arrière. Une purge ultérieure exige une décision distincte, des numéros de réunion explicites et une rétention minimale de sept jours. La commande vérifie l’empreinte des deux copies et les références encore utilisées avant l’effacement.
 
-### Une fois tout migré
-
-Le Drive partagé ne sert plus qu'à la récupération des Meet. On peut le garder pour ça (la
-copie y reste instantanée), ou vider `EKOVIDEO_VIDEO_DOSSIER`. Le compte de service garde
-alors l'accès Drive en lecture seule, le temps de copier un Meet vers GCS.
-
-Prochaine étape possible : des **URL signées**. Le lecteur lirait la vidéo directement dans
-GCS, sans passer par le serveur. Il faudrait ouvrir CORS sur le bucket, parce que le
-navigateur qui retraite une réunion lit la vidéo par `fetch`.
+Après validation du pilote, activer `EKOVIDEO_GCS_VIDEO_UPLOADS=1` pour orienter les nouvelles vidéos vers Cloud Storage. Les audios, la récupération Meet et les sessions Drive déjà ouvertes continuent d’utiliser Drive. Retirer cette option pour reprendre les dépôts vidéo dans Drive. Conserver les réglages du bucket tant que des réunions utilisent une copie Cloud Storage.

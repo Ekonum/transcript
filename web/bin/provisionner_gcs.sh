@@ -70,12 +70,11 @@ g storage buckets add-iam-policy-binding "gs://${BUCKET}" \
 
 cat <<FIN
 
-Variable du stack (rien de secret), en plus des trois existantes :
+Paramètres du pilote du stack :
   EKOVIDEO_GCS_BUCKET=${BUCKET}
   EKOVIDEO_GCS_SERVICE_ACCOUNT=${COMPTE}
 
 Puis, dans le conteneur :
   python -m web.app.migration_gcs             # combien, et quel poids
-  python -m web.app.migration_gcs --apply     # copier, vérifier, basculer
-  python -m web.app.migration_gcs --purge-drive   # une semaine plus tard
+  python -m web.app.migration_gcs --apply --job NUMERO   # réunion validée
 FIN

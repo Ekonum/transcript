@@ -61,15 +61,16 @@ services:
       # attendant » est le genre de provisoire qui reste.
       EKOVIDEO_SECRET_KEY: "${EKOVIDEO_SECRET_KEY:?clé de chiffrement requise}"
 
+      # The pilot reads verified copies. Enable new video uploads separately.
+      EKOVIDEO_GCS_VIDEO_UPLOADS: "${EKOVIDEO_GCS_VIDEO_UPLOADS:-0}"
+      EKOVIDEO_GCS_BUCKET: "${EKOVIDEO_GCS_BUCKET:-}"
+      EKOVIDEO_GCS_SERVICE_ACCOUNT: "${EKOVIDEO_GCS_SERVICE_ACCOUNT:-}"
+
       # Enrôlement des Mac : l'app locale propose de transférer sa
       # bibliothèque. Suppose que Cloudflare Access laisse passer les
       # trois chemins machine (voir web/docs/ENROLEMENT.md) — nos jetons
       # y font office de serrure.
       EKOVIDEO_ENROLEMENT: "1"
-
-      # Both settings are required to write to the dedicated archive bucket.
-      EKOVIDEO_GCS_BUCKET: "${EKOVIDEO_GCS_BUCKET:-}"
-      EKOVIDEO_GCS_SERVICE_ACCOUNT: "${EKOVIDEO_GCS_SERVICE_ACCOUNT:-}"
 
       EKOVIDEO_WEB_STATE: "/data"
 

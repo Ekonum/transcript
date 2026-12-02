@@ -798,13 +798,13 @@ class Database:
     # -- migration Drive → Cloud Storage --------------------------------
 
     def videos_a_migrer(self, prefixe_gcs: str) -> list[dict]:
-        """Les réunions dont la vidéo, entière, est encore dans Drive — la
-        corbeille comprise : une réunion restaurée retrouve sa vidéo."""
+        """Références Drive actives dont le transfert est terminé."""
         with self.connect() as conn:
             rows = conn.execute(
                 "SELECT id, filename, video_file_id, video_bytes FROM jobs "
-                "WHERE video_file_id IS NOT NULL AND video_file_id != '' "
-                "AND video_session IS NULL AND substr(video_file_id, 1, ?) != ? ORDER BY id",
+                "WHERE trim(video_file_id) != '' AND deleted_at IS NULL AND video_uploaded_at IS NOT NULL "
+                "AND video_bytes > 0 AND COALESCE(video_session, '') = '' "
+                "AND substr(video_file_id, 1, ?) != ? ORDER BY id",
                 (len(prefixe_gcs), prefixe_gcs),
             ).fetchall()
         return [dict(r) for r in rows]
@@ -815,8 +815,9 @@ class Database:
         with self.connect() as conn:
             changed = conn.execute(
                 "UPDATE jobs SET video_file_id = ? WHERE id = ? AND video_file_id = ? "
-                "AND video_session IS NULL",
-                (gcs_id, job_id, drive_id),
+                "AND COALESCE(video_session, '') = '' AND deleted_at IS NULL "
+                "AND video_uploaded_at IS NOT NULL AND video_bytes = ?",
+                (gcs_id, job_id, drive_id, taille),
             ).rowcount
             if changed:
                 conn.execute(
@@ -830,8 +831,11 @@ class Database:
     def originaux_drive_a_effacer(self, avant: str) -> list[dict]:
         with self.connect() as conn:
             rows = conn.execute(
-                "SELECT job_id, drive_id, gcs_id FROM storage_migrations "
-                "WHERE drive_deleted_at IS NULL AND migrated_at < ? ORDER BY migrated_at",
+                "SELECT m.* FROM storage_migrations m JOIN jobs j ON j.id = m.job_id "
+                "WHERE m.drive_deleted_at IS NULL AND m.migrated_at < ? AND j.video_file_id = m.gcs_id "
+                "AND j.deleted_at IS NULL AND COALESCE(j.video_session, '') = '' AND j.video_bytes = m.size_bytes "
+                "AND NOT EXISTS (SELECT 1 FROM jobs WHERE video_file_id = m.drive_id) "
+                "ORDER BY m.migrated_at",
                 (avant,),
             ).fetchall()
         return [dict(r) for r in rows]

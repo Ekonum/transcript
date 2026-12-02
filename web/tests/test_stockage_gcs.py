@@ -21,7 +21,7 @@ from unittest import mock
 
 from app import stockage as module
 from app.db import Database
-from app.migration_gcs import migrate, plan, purge_drive
+from app.migration_gcs import main, migrate, plan, purge_drive
 from app.stockage import (
     PREFIXE_GCS, DriveStockage, GcsStockage, Plage, StockageIndisponible, StockageMixte,
 )
@@ -84,28 +84,34 @@ class FakeBucket:
             if byte_range:
                 start, _, end = byte_range[6:].partition("-")
                 part = data[int(start): int(end) + 1 if end else None]
-                return _Response(part, 206, {"Content-Type": "video/mp4", "Content-Length": str(len(part))})
+                return _Response(part, 206, {"Content-Type": "video/mp4", "Content-Length": str(len(part)),
+                                             "Content-Range": f"bytes {start}-{int(start) + len(part) - 1}/{len(data)}"})
             return _Response(data, 200, {"Content-Type": "video/mp4", "Content-Length": str(len(data))})
         md5 = base64.b64encode(hashlib.md5(data).digest()).decode()
         return _Response(json.dumps({"name": name, "size": str(len(data)), "md5Hash": md5,
                                      "contentType": "video/mp4", "storageClass": "STANDARD"}).encode())
 
 
-class FakeDrive:
+class FakeDrive(DriveStockage):
     """The Drive side, at the interface level."""
 
-    ecriture = True
-
     def __init__(self, files: dict[str, bytes]):
+        super().__init__(lambda: "fake-drive", "shared-folder")
         self.files = dict(files)
+        self.downloaded = []
+        self.overrides = {}
         self.deleted: list[str] = []
 
     def metadonnees(self, file_id):
+        if file_id == self._dossier:
+            return {"id": file_id, "driveId": "shared-drive", "trashed": False,
+                    "mimeType": "application/vnd.google-apps.folder"}
         data = self.files[file_id]
-        return {"id": file_id, "name": "meet.mp4", "size": str(len(data)), "mimeType": "video/mp4",
-                "md5Checksum": hashlib.md5(data).hexdigest()}
+        return {"id": file_id, "driveId": "shared-drive", "parents": [self._dossier], "trashed": False, "name": "meet.mp4", "size": str(len(data)), "mimeType": "video/mp4",
+                "md5Checksum": hashlib.md5(data).hexdigest(), **self.overrides.get(file_id, {})}
 
     def lire(self, file_id, plage=""):
+        self.downloaded.append(file_id)
         data = self.files[file_id]
         return Plage(200, {}, iter([data[i:i + 3] for i in range(0, len(data), 3)]))
 
@@ -117,6 +123,9 @@ class FakeDrive:
         new = f"copy-of-{file_id}"
         self.files[new] = self.files[file_id]
         return {"id": new, "size": str(len(self.files[new]))}
+
+    def ouvrir_envoi(self, nom, taille, type_="video/mp4"):
+        return "https://www.googleapis.com/upload/drive/v3/fake"
 
     def envoyer_morceau(self, session, debut, octets, total):
         return "drive-file"
@@ -185,7 +194,16 @@ class StockageMixteTestCase(unittest.TestCase):
         self.drive = FakeDrive({"d1": b"drive video"})
         self.mix = StockageMixte(_gcs(self.bucket), self.drive)
 
-    def test_new_uploads_go_to_gcs(self):
+    def test_configuring_a_pilot_preserves_drive_uploads(self):
+        for mime in ["audio/mp4", "video/mp4"]:
+            session = self.mix.ouvrir_envoi("new-file", 4, mime)
+            self.assertEqual(self.mix.envoyer_morceau(session, 0, b"abcd", 4), "drive-file")
+        self.assertEqual(self.bucket.calls, [])
+
+    def test_only_new_video_uploads_go_to_gcs_when_enabled(self):
+        self.mix = StockageMixte(_gcs(self.bucket), self.drive, upload_videos=True)
+        session = self.mix.ouvrir_envoi("recording.m4a", 4, "audio/mp4")
+        self.assertEqual(self.mix.envoyer_morceau(session, 0, b"abcd", 4), "drive-file")
         session = self.mix.ouvrir_envoi("transcript-2.mp4", 4)
         self.assertTrue(self.mix.envoyer_morceau(session, 0, b"abcd", 4).startswith(PREFIXE_GCS))
 
@@ -203,8 +221,10 @@ class StockageMixteTestCase(unittest.TestCase):
 
     def test_meet_recovery_copies_inside_drive_while_it_exists(self):
         self.assertEqual(self.mix.copy_from("d1", "transcript-3.mp4")["id"], "copy-of-d1")
-        self.drive.ecriture = False
-        self.assertTrue(self.mix.copy_from("d1", "transcript-3.mp4")["id"].startswith(PREFIXE_GCS))
+        unavailable = DriveStockage(lambda: "fake", "", lecture_seule=True)
+        with self.assertRaises(StockageIndisponible):
+            StockageMixte(_gcs(self.bucket), unavailable).copy_from("d1", "transcript-3.mp4")
+        self.assertEqual(self.bucket.calls, [])
 
     def test_without_drive_a_drive_id_cannot_be_read(self):
         with self.assertRaises(StockageIndisponible):
@@ -223,7 +243,7 @@ class StockageDepuisTestCase(unittest.TestCase):
 
         base = dict(gcp_cle=Path("/nonexistent.pem"), gcp_fournisseur="projects/1/x", gcp_compte="drive@test-project.iam.gserviceaccount.com",
                     public_url="https://transcript.test", video_dossier="shared", gcs_bucket="",
-                    gcs_service_account="archive@test-project.iam.gserviceaccount.com")
+                    gcs_service_account="archive@test-project.iam.gserviceaccount.com", gcs_video_uploads=False)
         return SimpleNamespace(**{**base, **values})
 
     def test_config_uses_different_iam_principals_and_scopes(self):
@@ -301,7 +321,7 @@ class MigrationTestCase(unittest.TestCase):
     def test_moves_each_drive_video_once_and_keeps_the_original(self):
         first, second = self._job("d1", 13), self._job("d2", 14)
         out = io.StringIO()
-        self.assertEqual(migrate(self.db, self.mix, out=out), (2, 0))
+        self.assertEqual(migrate(self.db, self.mix, job_ids={first, second}, out=out), (2, 0))
         for job_id, content in ((first, b"first meeting"), (second, b"second meeting")):
             video = self.db.get_job(job_id)["video_file_id"]
             self.assertTrue(video.startswith(PREFIXE_GCS))
@@ -314,31 +334,127 @@ class MigrationTestCase(unittest.TestCase):
         job_id = self._job("d1", 13)
         real_copy = self.mix.gcs.copier_depuis
 
-        def copy_while_replaced(*args):
-            result = real_copy(*args)
+        def copy_while_replaced(*args, **kwargs):
+            result = real_copy(*args, **kwargs)
             self.db.terminer_envoi_video(job_id, "gs:reunions/replaced.mp4")
             return result
 
         with mock.patch.object(self.mix.gcs, "copier_depuis", copy_while_replaced):
-            self.assertEqual(migrate(self.db, self.mix, out=io.StringIO()), (0, 0))
+            self.assertEqual(migrate(self.db, self.mix, job_ids={job_id}, out=io.StringIO()), (0, 0))
         self.assertEqual(self.db.get_job(job_id)["video_file_id"], "gs:reunions/replaced.mp4")
         self.assertEqual(self.bucket.objects, {})  # the orphaned copy is gone
 
     def test_a_failure_is_retried_next_time(self):
-        self._job("missing", 5)
+        job_id = self._job("missing", 5)
         self.drive.files["missing"] = b"12345"
         self.bucket.corrupt = True
-        self.assertEqual(migrate(self.db, self.mix, out=io.StringIO()), (0, 1))
+        self.assertEqual(migrate(self.db, self.mix, job_ids={job_id}, out=io.StringIO()), (0, 1))
         self.bucket.corrupt = False
-        self.assertEqual(migrate(self.db, self.mix, out=io.StringIO()), (1, 0))
+        self.assertEqual(migrate(self.db, self.mix, job_ids={job_id}, out=io.StringIO()), (1, 0))
+
+    def test_linked_meeting_keeps_its_player_range_access_and_odoo_note(self):
+        from fastapi.testclient import TestClient
+        from app.main import create_app
+        from tests.test_api import _settings
+
+        job_id = self._job("d1", 13)
+        self.db.set_odoo_link(job_id, model="project.task", record_id=100, message_id=200)
+        self.assertEqual(migrate(self.db, self.mix, job_ids={job_id}, out=io.StringIO()), (1, 0))
+
+        app = create_app(_settings(self.db.path.parent), database=self.db, stockage_factory=lambda: self.mix)
+        with TestClient(app) as client:
+            url = f"/api/jobs/{job_id}/video"
+            before = len(self.bucket.calls)
+            other = self.db.user_id_for_email("other@example.test")
+            _, token = self.db.create_api_token(other, "test")
+            self.assertEqual(client.get(url, headers={"Authorization": f"Bearer {token}"}).status_code, 404)
+            self.assertEqual(len(self.bucket.calls), before)
+            response = client.get(url, headers={"Range": "bytes=0-4"})
+            self.assertEqual((response.status_code, response.content), (206, b"first"))
+            self.assertEqual(response.headers["Content-Range"], "bytes 0-4/13")
+            self.assertEqual(response.headers["Content-Length"], "5")
+            self.assertEqual(response.headers["Accept-Ranges"], "bytes")
+
+        job = self.db.get_job(job_id)
+        self.assertEqual((job["odoo_model"], job["odoo_record_id"], job["odoo_message_id"]),
+                         ("project.task", 100, 200))
+        self.assertEqual(self.drive.files["d1"], b"first meeting")
+
+    def test_only_the_selected_managed_video_is_copied(self):
+        selected, other = self._job("d1", 13), self._job("d2", 14)
+        self.assertEqual(migrate(self.db, self.mix, job_ids={selected}, out=io.StringIO()), (1, 0))
+        self.assertEqual(self.drive.downloaded, ["d1"])
+        self.assertEqual(self.db.get_job(other)["video_file_id"], "d2")
+        self.assertEqual(migrate(self.db, self.mix, job_ids={selected}, out=io.StringIO()), (0, 0))
+        self.assertEqual(self.drive.downloaded, ["d1"])
+
+    def test_trash_and_pending_replacements_are_excluded_even_if_selected(self):
+        trashed, pending = self._job("d1", 13), self._job("d2", 14)
+        self.db.jeter_job(trashed)
+        self.db.ouvrir_envoi_video(pending, "pending-upload", 30)
+        self.assertEqual(plan(self.db), [])
+        self.assertEqual(migrate(self.db, self.mix, job_ids={trashed, pending}, out=io.StringIO()), (0, 2))
+        self.assertEqual(self.drive.downloaded, [])
+        self.assertEqual(self.bucket.calls, [])
+
+    def test_managed_video_validation_precedes_downloading_or_opening_a_session(self):
+        job_id = self._job("d1", 13)
+        for override in [{"parents": ["personal"]}, {"driveId": "third-party"}, {"trashed": True},
+                         {"mimeType": "audio/mp4"}, {"md5Checksum": None}, {"size": "12"}]:
+            with self.subTest(override=override):
+                self.drive.overrides["d1"] = override
+                self.assertEqual(migrate(self.db, self.mix, job_ids={job_id}, out=io.StringIO()), (0, 1))
+        self.assertEqual(self.drive.downloaded, [])
+        self.assertEqual(self.bucket.calls, [])
+
+    def test_trashed_during_copy_keeps_the_drive_reference(self):
+        job_id = self._job("d1", 13)
+        real_copy = self.mix.gcs.copier_depuis
+        def copy_and_trash(*args, **kwargs):
+            result = real_copy(*args, **kwargs)
+            self.db.jeter_job(job_id)
+            return result
+        with mock.patch.object(self.mix.gcs, "copier_depuis", copy_and_trash):
+            self.assertEqual(migrate(self.db, self.mix, job_ids={job_id}, out=io.StringIO()), (0, 0))
+        self.assertEqual(self.db.get_job(job_id)["video_file_id"], "d1")
+        self.assertEqual(self.bucket.objects, {})
+
+    def test_purge_preserves_shared_references_and_changed_copies(self):
+        job_id = self._job("d1", 13)
+        migrate(self.db, self.mix, job_ids={job_id}, out=io.StringIO())
+        other = self._job("d1", 13)
+        with self.db.connect() as conn:
+            conn.execute("UPDATE storage_migrations SET migrated_at = '2020-01-01'")
+        self.assertEqual(purge_drive(self.db, self.mix, job_ids={job_id}, out=io.StringIO()), 0)
+        self.db.supprimer_job(other)
+        self.drive.files["d1"] = b"changed media"
+        self.assertEqual(purge_drive(self.db, self.mix, job_ids={job_id}, out=io.StringIO()), 0)
+        self.assertEqual(self.drive.deleted, [])
+        self.drive.files["d1"] = b"first meeting"
+        target = self.db.get_job(job_id)["video_file_id"][len(PREFIXE_GCS):]
+        self.bucket.objects[target] = b"corrupt"
+        self.assertEqual(purge_drive(self.db, self.mix, job_ids={job_id}, out=io.StringIO()), 0)
+        self.assertEqual(self.drive.deleted, [])
+
+    def test_writes_require_explicit_meetings_before_opening_a_database(self):
+        from contextlib import redirect_stderr
+
+        for action in ["--apply", "--purge-drive"]:
+            with self.subTest(action=action), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                main([action])
 
     def test_purge_deletes_drive_originals_after_the_delay_only(self):
-        self._job("d1", 13)
-        migrate(self.db, self.mix, out=io.StringIO())
-        self.assertEqual(purge_drive(self.db, self.mix, days=7, out=io.StringIO()), 0)
-        self.assertEqual(purge_drive(self.db, self.mix, days=-1, out=io.StringIO()), 1)
+        job_id = self._job("d1", 13)
+        migrate(self.db, self.mix, job_ids={job_id}, out=io.StringIO())
+        self.assertEqual(purge_drive(self.db, self.mix, job_ids={job_id}, out=io.StringIO()), 0)
+        with self.assertRaises(ValueError):
+            purge_drive(self.db, self.mix, job_ids={job_id}, days=-1)
+        with self.db.connect() as conn:
+            conn.execute("UPDATE storage_migrations SET migrated_at = '2020-01-01'")
+        self.assertEqual(purge_drive(self.db, self.mix, job_ids=set(), out=io.StringIO()), 0)
+        self.assertEqual(purge_drive(self.db, self.mix, job_ids={job_id}, out=io.StringIO()), 1)
         self.assertEqual(self.drive.deleted, ["d1"])
-        self.assertEqual(purge_drive(self.db, self.mix, days=-1, out=io.StringIO()), 0)
+        self.assertEqual(purge_drive(self.db, self.mix, job_ids={job_id}, out=io.StringIO()), 0)
 
 
 if __name__ == "__main__":
