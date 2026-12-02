@@ -1,9 +1,65 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createPreparer } from '../src/preparation.js';
+import { createPreparer, meetingMoment, snapshotFile } from '../src/preparation.js';
+import { packFile, unpackFile } from '../src/draft-storage.js';
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 const file = (name) => new File(['audio'], name, { type: 'audio/mp4', lastModified: 1700000000000 });
+
+test('la recherche réutilise la copie du fichier ouvert avec ses dates et ses morceaux', async () => {
+  const original = file('réunion.m4a');
+  original.mergedParts = [file('premier.m4a'), file('suivant.m4a')];
+  original.audioParts = [{ start: 0, end: 1 }, { start: 1, end: 3 }];
+  original.draftState = { dateReunion: '2026-10-21T14:59' };
+  const stable = await snapshotFile(original);
+  const selectedMoment = meetingMoment(stable, 60);
+  let observed;
+  const store = createPreparer({ snapshot: snapshotFile, durationOf: async () => 60,
+    identify: async (media, options) => { observed = media; return { moment: options.moment }; },
+    settings: async () => ({ audio: {} }) });
+  stable.draftState = { dateReunion: '2026-10-22T09:30' };
+  const result = await store.prepare(stable);
+  assert.equal(observed, stable);
+  assert.equal(result.moment, selectedMoment);
+  assert.notEqual(stable, original);
+  const restored = unpackFile(structuredClone(packFile(stable)));
+  assert.equal(await restored.text(), 'audio');
+  assert.equal(restored.lastModified, original.lastModified);
+  assert.equal(restored.draftState.dateReunion, '2026-10-22T09:30');
+  assert.deepEqual(restored.audioParts, original.audioParts);
+  assert.deepEqual(restored.mergedParts.map((part) => part.name), original.mergedParts.map((part) => part.name));
+});
+
+test('la file et le formulaire partagent une lecture en cours, une lecture ratée reste réessayable', async () => {
+  const input = file('réunion.m4a');
+  let reads = 0;
+  let finish;
+  input.arrayBuffer = () => {
+    reads++;
+    return new Promise((resolve) => { finish = resolve; });
+  };
+  const queued = snapshotFile(input);
+  const selected = snapshotFile(input);
+  assert.equal(reads, 1);
+  finish(new Uint8Array([1, 2, 3]).buffer);
+  assert.equal(await queued, await selected);
+
+  input.arrayBuffer = async () => { throw new Error('lecture interrompue'); };
+  await Promise.all([
+    assert.rejects(snapshotFile(input), /lecture interrompue/),
+    assert.rejects(snapshotFile(input), /lecture interrompue/),
+  ]);
+  input.arrayBuffer = async () => new Uint8Array([4]).buffer;
+  assert.deepEqual([...new Uint8Array(await (await snapshotFile(input)).arrayBuffer())], [4]);
+});
+
+test('deux fichiers homonymes de même taille et date gardent chacun leur contenu', async () => {
+  const options = { type: 'audio/mp4', lastModified: 1700000000000 };
+  const files = ['A', 'B'].map((value) => new File([value], 'réunion.m4a', options));
+  const copies = await Promise.all(files.map(snapshotFile));
+  assert.deepEqual(await Promise.all(copies.map((copy) => copy.text())), ['A', 'B']);
+});
+
 function harness(identify) {
   return createPreparer({ snapshot: async (f) => f, durationOf: async () => 60,
     identify, settings: async () => ({ audio: {} }) });
