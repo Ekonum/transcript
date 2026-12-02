@@ -2246,6 +2246,7 @@ class FauxStockage:
 
     def __init__(self):
         self.sessions: dict[str, bytearray] = {}
+        self.file_ids: dict[str, str] = {}
         self.fichiers: dict[str, bytes] = {}
         self.supprimes: list[str] = []
         self.lectures: list[str] = []
@@ -2263,7 +2264,16 @@ class FauxStockage:
             return None
         fichier_id = f"drive-{len(self.fichiers) + 1}"
         self.fichiers[fichier_id] = bytes(tampon)
+        self.file_ids[session] = fichier_id
         return fichier_id
+
+    def upload_chunk(self, session, start, data, total):
+        self.envoyer_morceau(session, start, data, total)
+        return self.upload_progress(session, total)
+
+    def upload_progress(self, session, total):
+        from app.stockage import UploadProgress
+        return UploadProgress(len(self.sessions[session]), self.file_ids.get(session))
 
     def lire(self, fichier_id, plage=""):
         from app.stockage import Plage
@@ -2326,6 +2336,83 @@ class VideoTestCase(_Fixture):
         self.assertTrue(fiche["video"]["presente"])
         self.assertFalse(fiche["video"]["en_cours"])
         self.assertEqual(self.drive.fichiers["drive-1"], b"0123456789")
+
+    def test_partial_archive_receipt_never_skips_bytes(self):
+        from unittest.mock import patch
+        job_id = self._reunion()
+        opened = self.client.post(f"/api/jobs/{job_id}/video", json={"taille": 8}).json()
+        headers = {"X-Archive-Upload": opened.get("upload_id", "")}
+        write = self.drive.envoyer_morceau
+        with patch.object(self.drive, "envoyer_morceau", side_effect=lambda s, d, b, t: write(s, d, b[:2], t)):
+            part = self.client.put(f"/api/jobs/{job_id}/video?debut=0", content=b"abcd", headers=headers)
+        self.assertEqual(part.json()["recu"], 2)
+        rest = self.client.put(f"/api/jobs/{job_id}/video?debut=2", content=b"cdefgh", headers=headers)
+        self.assertTrue(rest.json()["termine"])
+        self.assertEqual(self.drive.fichiers["drive-1"], b"abcdefgh")
+
+    def test_archive_replacement_recovers_a_lost_final_receipt_once(self):
+        from unittest.mock import patch
+        from app.stockage import StockageIndisponible
+        job_id = self._reunion()
+        self._envoyer(job_id, b"old")
+        base = f"/api/jobs/{job_id}/video"
+        opened = self.client.post(base, json={"taille": 4, "remplacer": True}).json()
+        headers = {"X-Archive-Upload": opened["upload_id"]}
+        write = self.drive.envoyer_morceau
+
+        def lose_reply(*args):
+            write(*args)
+            raise StockageIndisponible("réponse perdue")
+
+        with patch.object(self.drive, "envoyer_morceau", side_effect=lose_reply):
+            self.assertEqual(self.client.put(base + "?debut=0", content=b"next", headers=headers).status_code, 502)
+        self.assertEqual(self.client.get(base).content, b"old")
+        for _ in range(2):
+            state = self.client.post(base + "/progress", headers=headers)
+            self.assertEqual(state.json(), {"recu": 4, "total": 4, "termine": True})
+        self.assertEqual(self.client.get(base).content, b"next")
+        self.assertEqual(self.drive.supprimes, ["drive-1"])
+
+    def test_archive_requests_from_a_replaced_tab_do_not_touch_the_new_upload(self):
+        base = f"/api/jobs/{self._reunion()}/video"
+        old = self.client.post(base, json={"taille": 4}).json()["upload_id"]
+        new = self.client.post(base, json={"taille": 4}).json()["upload_id"]
+        self.assertNotEqual(old, new)
+        self.assertEqual(self.client.post(base + "/progress", headers={"X-Archive-Upload": old}).status_code, 409)
+        self.assertEqual(self.client.put(base + "?debut=0", content=b"old!", headers={"X-Archive-Upload": old}).status_code, 409)
+        self.assertFalse(any(self.drive.sessions.values()))
+        self.assertTrue(self.client.put(base + "?debut=0", content=b"new!", headers={"X-Archive-Upload": new}).json()["termine"])
+
+    def test_old_tab_retry_after_partial_confirmation_keeps_the_prefix(self):
+        from unittest.mock import patch
+        base = f"/api/jobs/{self._reunion()}/video"
+        self.client.post(base, json={"taille": 6})
+        write = self.drive.envoyer_morceau
+        with patch.object(self.drive, "envoyer_morceau", side_effect=lambda s, d, b, t: write(s, d, b[:2], t)):
+            self.assertEqual(self.client.put(base + "?debut=0", content=b"abcd").status_code, 502)
+        self.assertEqual(self.client.put(base + "?debut=0", content=b"abcd").json()["recu"], 4)
+        self.assertTrue(self.client.put(base + "?debut=4", content=b"ef").json()["termine"])
+        self.assertEqual(self.drive.fichiers["drive-1"], b"abcdef")
+
+    def test_upload_started_before_the_deployment_recovers_the_drive_position(self):
+        job_id = self._reunion()
+        base = f"/api/jobs/{job_id}/video"
+        self.client.post(base, json={"taille": 4})
+        job = self.db.get_job(job_id)
+        self.drive.envoyer_morceau(job["video_session"], 0, b"ab", 4)
+        with self.db.connect() as conn:
+            conn.execute("UPDATE jobs SET video_received=NULL, video_upload_id=NULL WHERE id = ?", (job_id,))
+        self.assertTrue(self.client.put(base + "?debut=2", content=b"cd").json()["termine"])
+        self.assertEqual(self.drive.fichiers["drive-1"], b"abcd")
+
+    def test_progress_requires_the_owner_and_the_upload_id(self):
+        other = self._recuperee(owner_id=self.db.user_id_for_email("other@example.test"))
+        upload_id = self.db.ouvrir_envoi_video(other, "private-session", 4)
+        self.assertEqual(self.client.post(f"/api/jobs/{other}/video/progress",
+                                          headers={"X-Archive-Upload": upload_id}).status_code, 404)
+        base = f"/api/jobs/{self._reunion()}/video"
+        self.client.post(base, json={"taille": 4})
+        self.assertEqual(self.client.post(base + "/progress").status_code, 400)
 
     def test_joindre_apres_un_envoi_interrompu(self):
         """Un envoi abandonné (onglet fermé) ne bloque pas « Joindre

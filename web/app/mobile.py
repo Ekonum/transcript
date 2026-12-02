@@ -173,7 +173,7 @@ def register_mobile_routes(
                 progress = storage().upload_progress(job["video_session"], total)
             except StockageIndisponible as exc:
                 raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc), headers=tus_headers) from exc
-            if db.record_mobile_receipt(job_id, job["video_session"], received,
+            if db.record_upload_receipt(job_id, job["video_session"], received,
                                         progress.offset, progress.file_id):
                 received = progress.offset
             else:
@@ -229,7 +229,7 @@ def register_mobile_routes(
             raise HTTPException(status.HTTP_502_BAD_GATEWAY,
                                 "Le stockage n’a pas confirmé le morceau attendu.",
                                 headers=tus_headers)
-        if not db.record_mobile_receipt(job_id, job["video_session"], offset, progress.offset, progress.file_id):
+        if not db.record_upload_receipt(job_id, job["video_session"], offset, progress.offset, progress.file_id):
             raise HTTPException(status.HTTP_409_CONFLICT, "La position a changé. Vérifier la reprise.",
                                 headers=tus_headers)
         if progress.offset != next_offset:
