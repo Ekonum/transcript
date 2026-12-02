@@ -261,9 +261,16 @@ CREATE TABLE IF NOT EXISTS recovered_sources (
 );
 CREATE INDEX IF NOT EXISTS idx_recovered_checksum ON recovered_sources (checksum);
 
--- La migration des vidéos de Drive vers Cloud Storage : ce qui est passé,
--- et quand l'original Drive a été effacé — seulement après un délai, la
--- copie GCS ayant fait ses preuves.
+-- A durable intent precedes each upload. Keep unclaimed and interrupted
+-- attempts visible to the retention operator, including across restarts.
+CREATE TABLE IF NOT EXISTS storage_archive_attempts (
+    object_name TEXT PRIMARY KEY,
+    job_id INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS storage_archive_attempts_job ON storage_archive_attempts(job_id);
+
+-- Verified pointers and their Drive originals survive an application rollback.
 CREATE TABLE IF NOT EXISTS storage_migrations (
     job_id           INTEGER NOT NULL,  -- sans clé étrangère : une réunion purgée laisse encore un original Drive à effacer
     drive_id         TEXT NOT NULL,
@@ -272,6 +279,7 @@ CREATE TABLE IF NOT EXISTS storage_migrations (
     md5              TEXT,
     migrated_at      TEXT NOT NULL,
     drive_deleted_at TEXT,
+    restored_at      TEXT,
     PRIMARY KEY (job_id, drive_id)
 );
 
@@ -289,10 +297,13 @@ def _digest(secret: str) -> str:
 
 
 class Database:
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, read_only: bool = False) -> None:
         self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         self._local = threading.local()
+        self._read_only = read_only
+        if read_only:
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.connect() as conn:
             conn.executescript(SCHEMA)
             self._migrate(conn)
@@ -303,6 +314,7 @@ class Database:
         La base de production porte déjà l'historique repris : les
         nouvelles colonnes s'ajoutent, la table ne se recrée pas.
         """
+        self._ensure_column(conn, "storage_migrations", "restored_at", "TEXT")
         for colonne, ddl in (
             ("odoo_login", "TEXT"),
             ("odoo_key_chiffree", "TEXT"),
@@ -378,9 +390,14 @@ class Database:
     def _conn(self) -> sqlite3.Connection:
         conn = getattr(self._local, "conn", None)
         if conn is None:
-            conn = sqlite3.connect(self.path, timeout=30, check_same_thread=False)
+            if self._read_only:
+                conn = sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True, timeout=30,
+                                       check_same_thread=False)
+                conn.execute("PRAGMA query_only=ON")
+            else:
+                conn = sqlite3.connect(self.path, timeout=30, check_same_thread=False)
+                conn.execute("PRAGMA journal_mode=WAL")
             conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA foreign_keys=ON")
             self._local.conn = conn
         return conn
@@ -797,28 +814,54 @@ class Database:
 
     # -- migration Drive → Cloud Storage --------------------------------
 
-    def videos_a_migrer(self, prefixe_gcs: str) -> list[dict]:
-        """Les réunions dont la vidéo, entière, est encore dans Drive — la
-        corbeille comprise : une réunion restaurée retrouve sa vidéo."""
+    def videos_a_migrer(self) -> list[dict]:
+        """Références Drive actives dont le transfert est terminé."""
         with self.connect() as conn:
             rows = conn.execute(
-                "SELECT id, filename, video_file_id, video_bytes FROM jobs "
-                "WHERE video_file_id IS NOT NULL AND video_file_id != '' "
-                "AND video_session IS NULL AND substr(video_file_id, 1, ?) != ? ORDER BY id",
-                (len(prefixe_gcs), prefixe_gcs),
+                "SELECT id, video_file_id, video_bytes FROM jobs "
+                "WHERE trim(video_file_id) != '' AND deleted_at IS NULL AND video_uploaded_at IS NOT NULL "
+                "AND video_bytes > 0 AND COALESCE(video_session, '') = '' "
+                "AND instr(video_file_id, ':') = 0 ORDER BY id"
             ).fetchall()
         return [dict(r) for r in rows]
 
-    def basculer_video(self, job_id: int, drive_id: str, gcs_id: str, taille: int, md5: str | None) -> bool:
+    def prepare_archive_copy(self, job: dict, object_name: str) -> bool:
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            active = conn.execute(
+                "SELECT 1 FROM jobs WHERE id = ? AND video_file_id = ? AND video_bytes = ? "
+                "AND deleted_at IS NULL AND COALESCE(video_session, '') = '' AND video_uploaded_at IS NOT NULL",
+                (job["id"], job["video_file_id"], job["video_bytes"]),
+            ).fetchone()
+            if not active:
+                return False
+            conn.execute(
+                "INSERT OR IGNORE INTO storage_archive_attempts (object_name, job_id, created_at) VALUES (?, ?, ?)",
+                (object_name, job["id"], datetime.now(timezone.utc).isoformat(timespec="seconds")),
+            )
+        return True
+
+    def has_archive_copy(self, job_id: int) -> bool:
+        with self.connect() as conn:
+            return conn.execute(
+                "SELECT 1 FROM storage_migrations WHERE job_id = ? "
+                "UNION ALL SELECT 1 FROM storage_archive_attempts WHERE job_id = ? LIMIT 1",
+                (job_id, job_id),
+            ).fetchone() is not None
+
+    def basculer_video(self, job_id: int, drive_id: str, gcs_id: str, taille: int, md5: str, object_name: str) -> bool:
         """Remplace l'identifiant Drive par l'objet GCS, si personne n'a
         changé la vidéo entre-temps. ``False`` : la copie est orpheline."""
         with self.connect() as conn:
             changed = conn.execute(
                 "UPDATE jobs SET video_file_id = ? WHERE id = ? AND video_file_id = ? "
-                "AND video_session IS NULL",
-                (gcs_id, job_id, drive_id),
+                "AND COALESCE(video_session, '') = '' AND deleted_at IS NULL "
+                "AND video_uploaded_at IS NOT NULL AND video_bytes = ?",
+                (gcs_id, job_id, drive_id, taille),
             ).rowcount
             if changed:
+                conn.execute("DELETE FROM storage_archive_attempts WHERE object_name = ? AND job_id = ?",
+                             (object_name, job_id))
                 conn.execute(
                     "INSERT OR REPLACE INTO storage_migrations "
                     "(job_id, drive_id, gcs_id, size_bytes, md5, migrated_at) VALUES (?, ?, ?, ?, ?, ?)",
@@ -827,21 +870,30 @@ class Database:
                 )
         return bool(changed)
 
-    def originaux_drive_a_effacer(self, avant: str) -> list[dict]:
+    def video_migration(self, job_id: int, file_id: str) -> dict | None:
         with self.connect() as conn:
-            rows = conn.execute(
-                "SELECT job_id, drive_id, gcs_id FROM storage_migrations "
-                "WHERE drive_deleted_at IS NULL AND migrated_at < ? ORDER BY migrated_at",
-                (avant,),
-            ).fetchall()
-        return [dict(r) for r in rows]
+            row = conn.execute(
+                "SELECT * FROM storage_migrations WHERE job_id = ? AND (drive_id = ? OR gcs_id = ?)",
+                (job_id, file_id, file_id),
+            ).fetchone()
+        return dict(row) if row else None
 
-    def original_drive_efface(self, job_id: int, drive_id: str) -> None:
+    def restore_drive_video(self, migration: dict) -> bool:
         with self.connect() as conn:
-            conn.execute(
-                "UPDATE storage_migrations SET drive_deleted_at = ? WHERE job_id = ? AND drive_id = ?",
-                (datetime.now(timezone.utc).isoformat(timespec="seconds"), job_id, drive_id),
-            )
+            changed = conn.execute(
+                "UPDATE jobs SET video_file_id = ? WHERE id = ? AND video_file_id = ? "
+                "AND video_bytes = ? AND deleted_at IS NULL AND COALESCE(video_session, '') = '' "
+                "AND EXISTS (SELECT 1 FROM storage_migrations WHERE job_id = ? AND gcs_id = ? "
+                "AND drive_id = ? AND drive_deleted_at IS NULL)",
+                (migration["drive_id"], migration["job_id"], migration["gcs_id"], migration["size_bytes"],
+                 migration["job_id"], migration["gcs_id"], migration["drive_id"]),
+            ).rowcount
+            if changed:
+                conn.execute(
+                    "UPDATE storage_migrations SET restored_at = ? WHERE job_id = ? AND gcs_id = ?",
+                    (datetime.now(timezone.utc).isoformat(timespec="seconds"), migration["job_id"], migration["gcs_id"]),
+                )
+        return bool(changed)
 
     def terminer_envoi_video(self, job_id: int, fichier_id: str) -> str | None:
         """Rend l'identifiant de la vidéo remplacée, à effacer du stockage."""

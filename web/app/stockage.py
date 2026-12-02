@@ -12,21 +12,20 @@ Deux partis pris :
 la lecture est un flux, plage par plage. Aucun fichier ne touche le disque,
 et la mémoire ne voit jamais plus d'un morceau.
 
-**Une interface étroite** : ouvrir un envoi, envoyer un morceau, lire une
-plage, copier, supprimer. Deux implémentations la suivent : le Drive partagé
-des débuts, et Cloud Storage (``GcsStockage``), un bucket en Autoclass qui
-range seul dans les classes froides ce qu'on ne relit plus. ``StockageMixte``
-les tient ensemble le temps de la migration : tout ce qui arrive va dans
-GCS, et chaque vidéo se lit là où elle est, d'après son identifiant
-(``gs:`` devant le nom de l'objet, rien devant un identifiant Drive).
+Drive reçoit les dépôts ordinaires. Le pilote copie les vidéos validées
+sur Cloud Storage et conserve les originaux. Une référence Drive reste
+opaque. Une référence Cloud Storage ``gsv:`` contient la génération et le
+nom d’objet. Le lecteur accepte aussi les anciennes références ``gs:``.
 """
 
 from __future__ import annotations
 
 import base64
+import binascii
 import hashlib
 import json
 import logging
+import re
 import uuid
 import urllib.error
 import urllib.parse
@@ -45,7 +44,12 @@ GCS_ENVOI_URL = "https://storage.googleapis.com/upload/storage/v1/b/{bucket}/o"
 GCS_OBJETS_URL = "https://storage.googleapis.com/storage/v1/b/{bucket}/o"
 # Devant le nom d'un objet GCS dans ``jobs.video_file_id`` : un identifiant
 # Drive n'a jamais de deux-points.
-PREFIXE_GCS = "gs:"
+PREFIXE_GCS = "gs:"  # Existing name-only references.
+VERSIONED_GCS = "gsv:"
+
+
+def is_gcs_reference(value: str) -> bool:
+    return value.startswith((PREFIXE_GCS, VERSIONED_GCS))
 
 # Drive exige des morceaux multiples de 256 Kio (sauf le dernier). 16 Mio
 # passe sous la limite de corps de Cloudflare et reste modeste pour un
@@ -55,6 +59,14 @@ MORCEAU = 16 * 1024 * 1024
 
 class StockageIndisponible(RuntimeError):
     """Le stockage vidéo n'est pas configuré ou ne répond pas."""
+
+
+class ArchiveRetentionPending(StockageIndisponible):
+    """The pilot cannot confirm permanent removal under its reader/creator grants."""
+
+
+class ArchiveExcluded(StockageIndisponible):
+    """Drive metadata does not qualify this reference for the archive pilot."""
 
 
 @dataclass(slots=True)
@@ -212,25 +224,60 @@ class DriveStockage(_ClientGoogle):
         fichier = self._relayer(session, debut, octets, total)
         return (str(fichier.get("id") or "") or None) if fichier is not None else None
 
+    @staticmethod
+    def _file_id(file_id: str) -> str:
+        # Never route a Cloud Storage reference to Drive when its bucket is absent.
+        if not re.fullmatch(r"[a-zA-Z0-9_-]+", file_id):
+            raise StockageIndisponible("Référence de fichier Drive invalide.")
+        return file_id
+
     def lire(self, fichier_id: str, plage: str = "") -> Plage:
         """Flux d'une plage du fichier — le lecteur vidéo demande des
         plages pour se déplacer dans la réunion sans tout télécharger."""
         return self._plage(self._requete(
             "GET",
-            f"{FICHIERS_URL}/{urllib.parse.quote(fichier_id)}?alt=media&supportsAllDrives=true",
+            f"{FICHIERS_URL}/{self._file_id(fichier_id)}?alt=media&supportsAllDrives=true",
             entetes={"Range": plage} if plage else None,
         ))
 
     def metadonnees(self, fichier_id: str) -> dict[str, Any]:
-        """Nom, taille, type et empreinte MD5 d'un fichier."""
+        """Métadonnées de qualification de l’archive, sans le nom du fichier."""
         reponse = self._requete(
             "GET",
-            f"{FICHIERS_URL}/{urllib.parse.quote(fichier_id)}?"
+            f"{FICHIERS_URL}/{self._file_id(fichier_id)}?"
             + urllib.parse.urlencode({"supportsAllDrives": "true",
-                                      "fields": "id,name,size,mimeType,md5Checksum"}),
+                                      "fields": "id,size,mimeType,md5Checksum,parents,driveId,trashed"}),
         )
         with reponse:
             return json.loads(reponse.read().decode("utf-8") or "{}")
+
+    def managed_drive_id(self) -> str:
+        if not self._dossier:
+            raise StockageIndisponible("Le dossier partagé Transcript est requis pour la migration.")
+        folder = self.metadonnees(self._dossier)
+        if (folder.get("id") != self._dossier or not folder.get("driveId")
+                or folder.get("mimeType") != "application/vnd.google-apps.folder"
+                or folder.get("trashed") is not False):
+            raise StockageIndisponible("Le dossier partagé Transcript n’a pas pu être confirmé.")
+        return folder["driveId"]
+
+    def managed_video_metadata(self, file_id: str, expected_bytes: int, drive_id: str) -> dict[str, Any]:
+        """Only media already stored directly in the verified shared folder."""
+        try:
+            data = self.metadonnees(file_id)
+        except StockageIndisponible as exc:
+            if isinstance(exc.__cause__, urllib.error.HTTPError) and exc.__cause__.code in (404, 410):
+                raise ArchiveExcluded("Fichier Drive absent ou inaccessible.") from None
+            raise
+        if data.get("id") != file_id:
+            raise StockageIndisponible("La réponse Drive porte sur un autre fichier.")
+        if (data.get("driveId") != drive_id or self._dossier not in (data.get("parents") or [])
+                or data.get("trashed") is not False
+                or not str(data.get("mimeType") or "").startswith("video/")
+                or str(data.get("size")) != str(expected_bytes)
+                or not re.fullmatch(r"[a-fA-F0-9]{32}", str(data.get("md5Checksum") or ""))):
+            raise ArchiveExcluded("La vidéo ne correspond pas à une archive gérée vérifiable.")
+        return data
 
     def copy_from(self, file_id: str, name: str) -> dict[str, Any]:
         """Copie un fichier du Drive de quelqu'un dans le stockage, sans
@@ -240,7 +287,7 @@ class DriveStockage(_ClientGoogle):
             raise StockageIndisponible("Plus de copie vers Drive : le stockage est dans GCS.")
         reponse = self._requete(
             "POST",
-            f"{FICHIERS_URL}/{urllib.parse.quote(file_id)}/copy?"
+            f"{FICHIERS_URL}/{self._file_id(file_id)}/copy?"
             + urllib.parse.urlencode({"supportsAllDrives": "true", "fields": "id,size,md5Checksum"}),
             corps=json.dumps({"name": name, "parents": [self._dossier]}).encode(),
             type_="application/json; charset=UTF-8",
@@ -255,7 +302,7 @@ class DriveStockage(_ClientGoogle):
         try:
             self._requete(
                 "DELETE",
-                f"{FICHIERS_URL}/{urllib.parse.quote(fichier_id)}?supportsAllDrives=true",
+                f"{FICHIERS_URL}/{self._file_id(fichier_id)}?supportsAllDrives=true",
             ).close()
         except StockageIndisponible as exc:
             # Un fichier déjà absent ne doit pas empêcher de purger la
@@ -265,12 +312,10 @@ class DriveStockage(_ClientGoogle):
 
 
 class GcsStockage(_ClientGoogle):
-    """Un bucket Cloud Storage, piloté par le même compte de service.
+    """Un bucket Cloud Storage, piloté par un compte de service dédié.
 
-    Le bucket est en **Autoclass** : un objet qu'on ne relit pas descend
-    seul en Nearline, Coldline puis Archive, et remonte en Standard dès
-    qu'on le relit — sans frais de récupération ni de suppression
-    anticipée. C'est le stockage froid sans le piège de la classe figée.
+    Le Portail porte la région, les règles de conservation et les
+    droits de création et de lecture des objets du pilote.
     """
 
     NOM = "Cloud Storage"
@@ -289,20 +334,35 @@ class GcsStockage(_ClientGoogle):
         self._bucket = bucket
         self._prefixe = prefixe
 
-    def _objet(self, fichier_id: str) -> str:
-        if not fichier_id.startswith(PREFIXE_GCS):
-            raise StockageIndisponible(f"Pas un objet Cloud Storage : {fichier_id}.")
-        return urllib.parse.quote(fichier_id[len(PREFIXE_GCS):], safe="")
+    def _object_url(self, file_id: str, **query: str) -> str:
+        if file_id.startswith(VERSIONED_GCS):
+            generation, _, name = file_id[len(VERSIONED_GCS):].partition(":")
+            if not name or not re.fullmatch(r"[1-9][0-9]*", generation):
+                raise StockageIndisponible("Référence de génération Cloud Storage invalide.")
+            query["generation"] = generation
+        elif file_id.startswith(PREFIXE_GCS):
+            name = file_id[len(PREFIXE_GCS):]
+        else:
+            raise StockageIndisponible("Référence Cloud Storage invalide.")
+        path = f"{GCS_OBJETS_URL.format(bucket=self._bucket)}/{urllib.parse.quote(name, safe='')}"
+        return f"{path}?{urllib.parse.urlencode(query)}" if query else path
 
     def ouvrir_envoi(self, nom: str, taille: int, type_: str = "video/mp4") -> str:
         """Comme Drive, une session reprenable dont l'adresse reste côté
         serveur. Le nom porte un préfixe unique : remplacer une vidéo
         écrit un nouvel objet, l'ancien n'est effacé qu'ensuite."""
-        objet = f"{self._prefixe}{uuid.uuid4().hex[:12]}-{nom}"
+        return self._open_upload(f"{self._prefixe}{uuid.uuid4().hex}-{nom}", taille, type_)
+
+    def migration_object(self, job_id: int, drive_id: str, md5: str) -> str:
+        # A retry after a lost response must find the same immutable object.
+        digest = hashlib.sha256(f"{drive_id}:{md5}".encode()).hexdigest()
+        return f"{self._prefixe}pilote/{job_id}/{digest}"
+
+    def _open_upload(self, objet: str, taille: int, type_: str) -> str:
         reponse = self._requete(
             "POST",
             GCS_ENVOI_URL.format(bucket=self._bucket) + "?"
-            + urllib.parse.urlencode({"uploadType": "resumable", "name": objet}),
+            + urllib.parse.urlencode({"uploadType": "resumable", "name": objet, "ifGenerationMatch": "0"}),
             corps=json.dumps({"name": objet, "contentType": type_}).encode(),
             type_="application/json; charset=UTF-8",
             entetes={
@@ -323,14 +383,15 @@ class GcsStockage(_ClientGoogle):
         if objet is None:
             return None
         nom = str(objet.get("name") or "")
-        if not nom:
-            raise StockageIndisponible("Cloud Storage n'a pas rendu l'objet envoyé.")
-        return PREFIXE_GCS + nom
+        generation = str(objet.get("generation") or "")
+        if not nom or not re.fullmatch(r"[1-9][0-9]*", generation) or str(objet.get("size")) != str(total):
+            raise StockageIndisponible("Cloud Storage n'a pas confirmé la version et la taille de l'objet.")
+        return f"{VERSIONED_GCS}{generation}:{nom}"
 
     def lire(self, fichier_id: str, plage: str = "") -> Plage:
         return self._plage(self._requete(
             "GET",
-            f"{GCS_OBJETS_URL.format(bucket=self._bucket)}/{self._objet(fichier_id)}?alt=media",
+            self._object_url(fichier_id, alt="media"),
             entetes={"Range": plage} if plage else None,
         ))
 
@@ -338,30 +399,51 @@ class GcsStockage(_ClientGoogle):
         """Taille et empreinte MD5 (en hexadécimal, comme Drive)."""
         reponse = self._requete(
             "GET",
-            f"{GCS_OBJETS_URL.format(bucket=self._bucket)}/{self._objet(fichier_id)}"
-            "?fields=name,size,contentType,md5Hash,storageClass",
+            self._object_url(fichier_id, fields="name,generation,size,contentType,md5Hash,storageClass"),
         )
         with reponse:
             objet = json.loads(reponse.read().decode("utf-8") or "{}")
-        md5 = objet.get("md5Hash")
+        generation = str(objet.get("generation") or "")
+        name = objet.get("name")
+        if not name or not re.fullmatch(r"[1-9][0-9]*", generation):
+            raise StockageIndisponible("Métadonnées de génération Cloud Storage incomplètes.")
+        version = f"{VERSIONED_GCS}{generation}:{name}"
+        if fichier_id not in (version, PREFIXE_GCS + name):
+            raise StockageIndisponible("Cloud Storage a rendu une autre version de l’objet.")
+        try:
+            digest = base64.b64decode(objet.get("md5Hash") or "", validate=True)
+        except (binascii.Error, ValueError, TypeError):
+            digest = b""
+        if len(digest) != 16:
+            raise StockageIndisponible("Empreinte MD5 Cloud Storage absente ou invalide.")
         return {
-            "id": PREFIXE_GCS + str(objet.get("name") or ""),
+            "id": version,
             "size": objet.get("size"),
             "mimeType": objet.get("contentType"),
-            "md5Checksum": base64.b64decode(md5).hex() if md5 else None,
+            "md5Checksum": digest.hex(),
             "storageClass": objet.get("storageClass"),
         }
 
-    def copier_depuis(self, source: DriveStockage, file_id: str, nom: str) -> dict[str, Any]:
+    def copier_depuis(self, source: DriveStockage, file_id: str, object_name: str,
+                      *, metadata: dict[str, Any]) -> dict[str, Any]:
         """Copie un fichier Drive dans le bucket. Google ne sait pas copier
         de l'un à l'autre : le serveur relaie, morceau par morceau, sans
         rien poser sur le disque. L'empreinte MD5 de Drive est vérifiée
         sur ce qui est passé, puis sur ce que GCS dit avoir reçu."""
-        meta = source.metadonnees(file_id)
+        meta = metadata
         total = int(meta.get("size") or 0)
         if total <= 0:
             raise StockageIndisponible("Fichier Drive vide ou sans taille.")
-        session = self.ouvrir_envoi(nom, total, meta.get("mimeType") or "video/mp4")
+        try:
+            existing = self.metadonnees(PREFIXE_GCS + object_name)
+        except StockageIndisponible as exc:
+            if not isinstance(exc.__cause__, urllib.error.HTTPError) or exc.__cause__.code != 404:
+                raise
+        else:
+            if str(existing["size"]) != str(total) or existing["md5Checksum"] != meta["md5Checksum"]:
+                raise StockageIndisponible("La copie conservée demande une vérification par le Portail.")
+            return existing
+        session = self._open_upload(object_name, total, meta["mimeType"])
         empreinte = hashlib.md5()
         tampon, envoye, fichier_id = bytearray(), 0, None
         for bloc in source.lire(file_id).flux:
@@ -376,52 +458,44 @@ class GcsStockage(_ClientGoogle):
             fichier_id = self.envoyer_morceau(session, envoye, bytes(tampon), total)
             envoye += len(tampon)
         attendu = meta.get("md5Checksum")
-        if not fichier_id or envoye != total or (attendu and empreinte.hexdigest() != attendu):
-            if fichier_id:
-                self.supprimer(fichier_id)
+        if not fichier_id or envoye != total or empreinte.hexdigest() != attendu:
             raise StockageIndisponible("La copie ne correspond pas à l'original.")
         recu = self.metadonnees(fichier_id)
-        if attendu and recu.get("md5Checksum") != attendu:
-            self.supprimer(fichier_id)
+        if (str(recu.get("size")) != str(total)
+                or recu.get("md5Checksum") != empreinte.hexdigest()):
             raise StockageIndisponible("Cloud Storage n'a pas reçu le même fichier.")
         return {"id": fichier_id, "size": total, "md5Checksum": attendu or empreinte.hexdigest()}
-
-    def supprimer(self, fichier_id: str) -> None:
-        """Suppression ; la suppression douce du bucket garde l'objet
-        quelques jours de plus, au cas où."""
-        try:
-            self._requete(
-                "DELETE", f"{GCS_OBJETS_URL.format(bucket=self._bucket)}/{self._objet(fichier_id)}",
-            ).close()
-        except StockageIndisponible as exc:
-            if "(404)" not in str(exc):
-                raise
 
 
 class StockageMixte:
     """Drive et GCS ensemble, le temps de la migration.
 
-    Tout ce qui arrive va dans GCS ; une vidéo se lit et s'efface là où
-    elle est. Une session d'envoi Drive ouverte avant la bascule va au bout
-    chez Drive : son adresse dit où elle mène.
+    Les nouveaux envois vont dans Drive pendant le pilote. Les objets
+    Cloud Storage du lot validé restent accessibles par le lecteur.
     """
 
-    def __init__(self, gcs: GcsStockage, drive: DriveStockage | None = None) -> None:
+    def __init__(self, gcs: GcsStockage | None, drive: DriveStockage | None = None) -> None:
         self.gcs = gcs
         self.drive = drive
 
     def _pour(self, fichier_id: str):
-        if fichier_id.startswith(PREFIXE_GCS):
+        if is_gcs_reference(fichier_id):
+            if self.gcs is None:
+                raise StockageIndisponible("Le compte d’archives Cloud Storage reste à configurer.")
             return self.gcs
         if self.drive is None:
             raise StockageIndisponible("Cette vidéo est restée dans le Drive, qui n'est plus configuré.")
         return self.drive
 
     def ouvrir_envoi(self, nom: str, taille: int, type_: str = "video/mp4") -> str:
-        return self.gcs.ouvrir_envoi(nom, taille, type_)
+        if self.drive is None:
+            raise StockageIndisponible("Un Drive est requis pour cet envoi.")
+        return self.drive.ouvrir_envoi(nom, taille, type_)
 
     def envoyer_morceau(self, session: str, debut: int, octets: bytes, total: int) -> str | None:
         if session.startswith("https://storage.googleapis.com/") or self.drive is None:
+            if self.gcs is None:
+                raise StockageIndisponible("Le compte d’archives Cloud Storage reste à configurer.")
             return self.gcs.envoyer_morceau(session, debut, octets, total)
         return self.drive.envoyer_morceau(session, debut, octets, total)
 
@@ -432,40 +506,50 @@ class StockageMixte:
         return self._pour(fichier_id).metadonnees(fichier_id)
 
     def copy_from(self, file_id: str, name: str) -> dict[str, Any]:
-        """La récupération d'un enregistrement Meet. Tant que le Drive
-        partagé existe, Google y copie chez lui, en un instant, et la
-        migration l'emmènera dans GCS avec le reste ; sans lui, le serveur
-        relaie la copie vers GCS, ce qui prend le temps du fichier."""
+        """La récupération Meet crée une copie gérée dans le Drive partagé."""
         if self.drive is None:
             raise StockageIndisponible("Lire un Drive demande l'accès Drive du compte de service.")
         if self.drive.ecriture:
             return self.drive.copy_from(file_id, name)
-        return self.gcs.copier_depuis(self.drive, file_id, name)
+        raise StockageIndisponible("Un dossier Drive partagé est requis pour la récupération des Meet.")
 
     def supprimer(self, fichier_id: str) -> None:
+        if is_gcs_reference(fichier_id):
+            raise ArchiveRetentionPending("Le responsable de conservation doit retirer cette archive pilote.")
         self._pour(fichier_id).supprimer(fichier_id)
 
 
-def stockage_depuis(config) -> DriveStockage | StockageMixte:
+def stockage_depuis(config, *, allow_drive_fallback: bool = False) -> DriveStockage | StockageMixte:
     """Le stockage que la configuration décrit.
 
-    Sans bucket : le Drive partagé, comme depuis le début. Avec un bucket :
-    GCS pour tout ce qui arrive, et le Drive en lecture — les vidéos pas
-    encore migrées, et la récupération des Meet.
+    Le Drive reste le stockage des nouveaux envois pendant le pilote.
+    Un compte distinct permet de lire et de vérifier les vidéos pilotes.
     """
     from .identite import IdentiteGoogle
 
-    def identite(portee: str) -> IdentiteGoogle:
+    def identite(compte: str, portee: str) -> IdentiteGoogle:
         return IdentiteGoogle(
             chemin_cle=config.gcp_cle,
             fournisseur=config.gcp_fournisseur,
-            compte=config.gcp_compte,
+            compte=compte,
             emetteur=config.public_url,
             portee=portee,
         )
 
-    drive = DriveStockage(identite(PORTEE), config.video_dossier,
+    drive = DriveStockage(identite(config.gcp_compte, PORTEE), config.video_dossier,
                           lecture_seule=bool(config.gcs_bucket))
     if not config.gcs_bucket:
         return drive
-    return StockageMixte(GcsStockage(identite(PORTEE_GCS), config.gcs_bucket), drive)
+    drive_account = config.gcp_compte.strip().lower()
+    archive_account = config.gcs_service_account.strip().lower()
+    # Numeric IDs and alternate spellings could identify the same principal.
+    account_email = r"[a-z0-9-]+@[a-z0-9-]+\.iam\.gserviceaccount\.com"
+    if (not re.fullmatch(account_email, drive_account)
+            or not re.fullmatch(account_email, archive_account)
+            or archive_account == drive_account):
+        message = "Cloud Storage exige l’adresse d’un compte de service distinct du compte Drive."
+        if allow_drive_fallback:
+            log.error(message)
+            return StockageMixte(None, drive)
+        raise StockageIndisponible(message)
+    return StockageMixte(GcsStockage(identite(archive_account, PORTEE_GCS), config.gcs_bucket), drive)

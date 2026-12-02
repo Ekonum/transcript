@@ -69,7 +69,7 @@ from .odoo import OdooGateway, OdooUnavailable
 from .secrets import BrokerAuth, GeminiKey, SecretError
 from .recovery import register_recovery_routes
 from .stockage import (
-    MORCEAU, StockageIndisponible, stockage_depuis,
+    MORCEAU, ArchiveRetentionPending, StockageIndisponible, stockage_depuis,
 )
 from .enqueteur import MODELE_ENQUETE, Conclusion, enqueter, enqueter_confirme
 from .sonde import FENETRE_SECONDES, identifier
@@ -422,15 +422,21 @@ def create_app(
         if not stockage_configure():
             raise StockageIndisponible("Stockage vidéo non configuré.")
         if "instance" not in etat_stockage:
-            etat_stockage["instance"] = stockage_depuis(config)
+            etat_stockage["instance"] = stockage_depuis(config, allow_drive_fallback=True)
         return etat_stockage["instance"]
 
     def stockage_configure() -> bool:
-        return bool(config.gcp_fournisseur and config.gcp_compte
+        return bool(config.public_url and config.gcp_fournisseur and config.gcp_compte
                     and (config.video_dossier or config.gcs_bucket))
 
     def stockage_disponible() -> bool:
-        return stockage_factory is not None or stockage_configure()
+        if stockage_factory is not None:
+            return True
+        try:
+            stockage()  # Configuration locale uniquement, aucun appel à Google.
+        except StockageIndisponible:
+            return False
+        return True
 
     def effacer(job_id: int) -> None:
         """Supprime une réunion pour de bon, vidéo comprise.
@@ -439,6 +445,10 @@ def create_app(
         corbeille et on réessaiera, plutôt que de laisser un fichier
         orphelin que plus rien ne référence.
         """
+        if db.has_archive_copy(job_id):
+            raise ArchiveRetentionPending(
+                "Réunion conservée dans la corbeille. Le responsable de conservation doit retirer ses copies pilotes."
+            )
         job = db.get_job(job_id) or {}
         if job.get("video_file_id"):
             stockage().supprimer(str(job["video_file_id"]))
@@ -1092,13 +1102,22 @@ def create_app(
         disparaître par ce chemin, il faut d'abord l'y avoir mise.
         """
         supprimees: list[int] = []
+        retained = 0
         for job in db.list_jobs(owner_id, limit=10_000, etat="corbeille"):
             try:
                 effacer(int(job["id"]))
                 supprimees.append(int(job["id"]))
+            except ArchiveRetentionPending:
+                retained += 1
             except StockageIndisponible as exc:
                 log.warning("réunion %s gardée à la corbeille : %s", job["id"], exc)
-        return {"deleted": supprimees}
+        result = {"deleted": supprimees}
+        if retained:
+            result["retention_message"] = (
+                "Une réunion reste dans la corbeille." if retained == 1
+                else f"{retained} réunions restent dans la corbeille."
+            ) + " Le responsable de conservation doit retirer les copies pilotes."
+        return result
 
     @app.delete("/api/jobs/{job_id}/permanent", status_code=status.HTTP_204_NO_CONTENT,
                 response_class=Response)
@@ -1115,6 +1134,8 @@ def create_app(
             )
         try:
             effacer(job_id)
+        except ArchiveRetentionPending as exc:
+            raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
         except StockageIndisponible as exc:
             raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc)) from exc
         return Response(status_code=status.HTTP_204_NO_CONTENT)

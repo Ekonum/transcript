@@ -106,7 +106,7 @@ ou donnée réelle modifiée. Voir [le périmètre et les preuves](KEYCLOAK-IDEN
 | 2 bis | Garder en base les erreurs du navigateur | prêt |
 | 3 | Un serveur MCP | prêt (les jetons d'API existent) |
 | 4 | Supprimer l'original en local après envoi | prêt |
-| 5 | Stockage des vidéos : passer de Google Drive à GCS | code prêt, bucket à créer |
+| 5 | Stockage des vidéos : passer de Google Drive à GCS | pilote en revue, validation Portail attendue |
 | 6 | Migrer les vidéos existantes du Drive | en grande partie fait |
 
 ## Accès Odoo relayé par le broker
@@ -164,25 +164,9 @@ jamais en silence.
 utiliser pour ses pièces jointes. À terme, une vidéo de réunion devrait
 pouvoir vivre à côté du dossier client, dans Odoo, sans copie.
 
-**Où on en est (23/11)** : Ekonum a maintenant un compte de facturation
-Google Cloud. `GcsStockage`, le mélange Drive + GCS le temps de la bascule,
-la commande de migration et `bin/provisionner_gcs.sh` sont prêts (voir
-STOCKAGE-VIDEO.md, « Cloud Storage »). Restent à faire : créer le bucket,
-poser `EKOVIDEO_GCS_BUCKET`, puis migrer.
+**Préparation du pilote**. La branche de migration contient l’adaptateur Cloud Storage et la coexistence avec Drive. Le pilote attend la validation du lot de vidéos gérées, du bucket, de sa région, de son coût et d’un compte de service d’archivage distinct. Le serveur réutilisera son fournisseur d’identité pour emprunter ce compte. Voir [Stockage vidéo](STOCKAGE-VIDEO.md#pilote-cloud-storage).
 
-**Pourquoi on avait attendu** : on a démarré sur un Drive partagé, qui ne
-demandait aucun compte de facturation GCP de plus. Le compte de service créé
-pour Drive est **le même** que celui dont Odoo aura besoin pour GCS : le
-travail d'identité est déjà fait.
-
-**Ce que ça changera** : `web/app/stockage.py` expose une interface étroite
-(ouvrir un envoi, envoyer un morceau, lire une plage, supprimer). GCS en sera
-une seconde implémentation, avec deux gains :
-
-- **URL signées** : le navigateur lira la vidéo directement dans GCS, sans
-  passer par notre serveur ;
-- **vraies classes de stockage** (Coldline, Archive) : le coût à la lecture,
-  que l'interface annonce déjà, deviendra réel.
+La recette du pilote conserve le lecteur de Transcript, les références Odoo et les deux copies. Le retour vérifie l’original Drive. Une bascule générale des dépôts, les URL de lecture directe et le retrait des copies après leur rétention restent à instruire.
 
 ## Migrer les vidéos existantes du Drive
 

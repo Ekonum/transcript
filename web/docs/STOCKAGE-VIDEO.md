@@ -1,8 +1,6 @@
 # Stockage vidéo
 
-> **Bascule vers Cloud Storage préparée (23/11/2026).** Le code sait écrire dans un bucket
-> GCS et relire ce qui est resté dans Drive ; il suffit de nommer le bucket. Voir
-> « Cloud Storage » plus bas. Tant que `EKOVIDEO_GCS_BUCKET` n'est pas posé, rien ne change.
+> **Préparation du pilote Cloud Storage.** Le stockage actif est le Drive partagé. La section Cloud Storage décrit les paramètres du futur pilote.
 
 Les vidéos compressées vont dans le Drive partagé **« transcript — stockage »**, dont le seul
 membre est le compte de service `transcript-stockage@transcript-509912.iam.gserviceaccount.com`.
@@ -53,69 +51,45 @@ pas été redéposé : même geste.
 **Retrouver le Drive** : les humains en ont été retirés (`--retirer-humains`). Pour y revenir,
 console d'administration Workspace → Drive partagés → « transcript — stockage ».
 
-## Cloud Storage
+## Pilote Cloud Storage
 
-Un bucket **`ekonum-transcript-reunions`**, à Paris (`europe-west9`), même projet, même compte
-de service, même fédération d'identité : rien de nouveau côté identité, seulement un second
-jeton à la portée `devstorage.read_write`.
+Le pilote copie uniquement des réunions professionnelles explicitement choisies. Tous les nouveaux enregistrements et les récupérations Meet continuent d’arriver dans le Drive partagé. La lecture des réunions du pilote conserve la même URL dans Transcript et la même référence dans Odoo.
 
-**Autoclass jusqu'à Archive** plutôt qu'une classe froide figée. Une réunion se relit
-surtout dans les jours qui suivent, presque plus ensuite. Autoclass fait descendre seul un
-objet qu'on ne lit pas (Standard → Nearline à 30 jours → Coldline à 90 → Archive à 365) et
-le remonte en Standard dès qu'on le relit, **sans frais de récupération ni de suppression
-anticipée**. Il prélève 0,0025 $ par millier d'objets et par mois, ce qui est négligeable
-à notre échelle. Une classe Coldline ou Archive fixée à la main ferait payer chaque
-relecture et chaque suppression avant 90 ou 365 jours.
+### Demande au Portail
 
-Le reste du bucket : accès uniforme, prévention de l'accès public, et 7 jours de
-suppression douce (une vidéo effacée par erreur se restaure).
+Valider la région, le coût et la transition de classe souhaitée pour les vidéos, puis déclarer le besoin dans `consumes.cloud_storage` du manifeste lorsque le contrat du Portail sera publié. Dans *Archives vidéo*, l’administrateur approuve la déclaration exacte. Le Portail prépare le bucket privé et lie l’identité fédérée de Transcript à un compte de service dédié, avec les seuls droits de lecture et de création d’objets. Confirmer ensuite l’accès de Transcript avec un objet fictif. [Contrat du Portail](https://github.com/Ekonum/ekonum-portail/pull/136)
 
-### Mettre en place
+Une fois l’accès approuvé et vérifié, renseigner `EKOVIDEO_GCS_BUCKET` et `EKOVIDEO_GCS_SERVICE_ACCOUNT` avec les références fournies. Le compte Drive existant porte le nom d’affichage « transcript — stockage vidéo ». Comparer les deux adresses complètes. Le serveur refuse d’emprunter le compte Drive pour Cloud Storage.
+
+### Vérifier le lot
+
+Exécuter le relevé dans l’environnement Transcript autorisé. La simulation ouvre la base en lecture seule et vérifie uniquement les métadonnées des identifiants déjà rattachés à des réunions actives, hors corbeille et dont l’envoi est terminé. Elle confirme le dossier, le Drive partagé, le type vidéo, la taille et la présence d’une empreinte Drive. Les doublons sont comptés une seule fois. Le résultat affiche le nombre de références examinées, les vidéos qualifiées, leur volume et les écarts. Une panne de Drive interrompt le relevé.
 
 ```bash
-gcloud auth login                                     # un humain, une fois
-web/bin/provisionner_gcs.sh transcript-509912         # bucket + droit du compte
+python -m web.app.migration_gcs
+python -m web.app.migration_gcs --job "$JOB_ID"
 ```
 
-Le script vérifie d'abord que le projet est rattaché au compte de facturation. Ensuite, on
-ajoute au stack `EKOVIDEO_GCS_BUCKET=ekonum-transcript-reunions`. Dès lors :
+La qualification par métadonnées ne permet pas de décider qu’une réunion est professionnelle. Retenir les numéros du lot validé avant toute copie.
 
-- tout envoi neuf va dans GCS (archive du navigateur, pièce jointe, téléphone) ;
-- un envoi Drive commencé avant la bascule va au bout chez Drive ;
-- chaque vidéo se lit et s'efface là où elle est. L'identifiant le dit : `gs:<objet>`
-  pour GCS, l'identifiant Drive sinon ;
-- la récupération des Meet copie toujours dans le Drive partagé, ce qui est instantané
-  parce que Google copie chez lui ; la migration les emmène ensuite. Sans Drive partagé
-  (`EKOVIDEO_VIDEO_DOSSIER` vide), le serveur relaie la copie vers GCS, ce qui prend le
-  temps du fichier.
-
-### Migrer l'existant
+### Copier et vérifier une réunion
 
 ```bash
-ssh server-casaos "sudo docker exec transcript python -m web.app.migration_gcs"
-# → N vidéos dans Drive, X Go. Simulation.
-ssh server-casaos "sudo docker exec transcript python -m web.app.migration_gcs --apply"
-# une semaine plus tard, les copies ayant fait leurs preuves :
-ssh server-casaos "sudo docker exec transcript python -m web.app.migration_gcs --purge-drive"
+python -m web.app.migration_gcs --apply --job "$JOB_ID"
 ```
 
-Pour chaque vidéo, le serveur lit Drive et écrit GCS morceau par morceau, sans rien poser
-sur le disque. Google ne sait pas copier de l'un à l'autre. La copie est vérifiée deux
-fois : contre le MD5 de Drive pendant le passage, puis contre celui que GCS dit avoir reçu.
-La réunion ne bascule que si personne n'a changé sa vidéo entre-temps ; sinon la copie est
-retirée. Une commande interrompue reprend où elle en était, et `--limit N` permet d'y aller
-par lots. La table `storage_migrations` garde la trace de chaque bascule et de
-l'effacement de l'original Drive, que `--purge-drive` ne fait qu'après 7 jours (`--days`).
+Le serveur enregistre le nom d’objet prévu avant de copier. Il vérifie la taille et l’empreinte des octets reçus par Cloud Storage. Un nouvel essai peut réutiliser la même copie vérifiée après une réponse perdue. Seule la génération précise de l’objet est rattachée à la réunion. Une modification concurrente, une mise en corbeille ou un remplacement en cours conserve la référence choisie par l’utilisateur.
 
-La commande n'affiche que des numéros de réunion, des tailles et des durées, jamais un nom
-de fichier ni un contenu.
+Vérifier sur chaque réunion la lecture par plage, le déplacement dans le lecteur et la fiche Odoo avec sa note. Les fichiers d’origine d’un Drive personnel ou tiers restent en dehors du lot.
 
-### Une fois tout migré
+### Revenir à Drive
 
-Le Drive partagé ne sert plus qu'à la récupération des Meet. On peut le garder pour ça (la
-copie y reste instantanée), ou vider `EKOVIDEO_VIDEO_DOSSIER`. Le compte de service garde
-alors l'accès Drive en lecture seule, le temps de copier un Meet vers GCS.
+```bash
+python -m web.app.migration_gcs --restore-drive --job "$JOB_ID"
+```
 
-Prochaine étape possible : des **URL signées**. Le lecteur lirait la vidéo directement dans
-GCS, sans passer par le serveur. Il faudrait ouvrir CORS sur le bucket, parce que le
-navigateur qui retraite une réunion lit la vidéo par `fetch`.
+Le retour fonctionne même si le bucket est indisponible. Il vérifie le dossier, la taille et le MD5 de l’original Drive, puis remplace la référence uniquement si la réunion utilise encore la génération concernée. L’objet GCS est conservé. Relancer le retour est sans effet si la réunion est déjà restaurée. Une nouvelle copie du même contenu peut réutiliser la génération vérifiée.
+
+### Conservation et retrait
+
+Le pilote conserve les deux copies et ne dispose d’aucune commande de purge. Les opérations inachevées ou sans rattachement restent identifiables dans `storage_archive_attempts`. Les générations rattachées, les originaux Drive et la date de retour figurent dans `storage_migrations`. Même avec une lecture de nouveau assurée par Drive, la suppression définitive attend le retrait des copies pilotes par le responsable de conservation. La réunion reste visible en corbeille avec le motif. Le déploiement général attend le circuit de retrait, sa preuve et son rapprochement avec ces deux journaux.
