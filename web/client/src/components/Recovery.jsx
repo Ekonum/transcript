@@ -159,9 +159,8 @@ function macSource(fichiers) {
       try {
         return await envoyer(vue, item, surProgression);
       } catch (e) {
-        // Pas de réunion vide dans la bibliothèque : un nouvel essai
-        // repartira de zéro.
-        await api.macAbandon(description, vue.job_id).catch(() => {});
+        // Le serveur garde la réunion dès que le stockage a pu recevoir des octets.
+        await api.macAbandon(description, vue.job_id, vue.upload_id).catch(() => {});
         throw e;
       }
     },

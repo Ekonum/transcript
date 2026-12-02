@@ -1250,6 +1250,8 @@ def create_app(
             # An older tab repeats a whole chunk after a lost response.
             # Keep its already stored prefix and send just the missing bytes.
             remaining = octets[received - debut:]
+            if job["mac_draft_discardable"] and not db.keep_started_mac_import(job_id, session):
+                raise HTTPException(status.HTTP_409_CONFLICT, "Cet import a été abandonné ou remplacé.")
             progress = await asyncio.to_thread(stockage().upload_chunk, session, received, remaining, total)
             if not received <= progress.offset <= end:
                 raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Le stockage a renvoyé une position incohérente.")

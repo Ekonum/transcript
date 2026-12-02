@@ -483,6 +483,10 @@ class MacImport(BaseModel):
     job_id: int | None = None
 
 
+class MacAbandon(MacImport):
+    upload_id: str | None = Field(default=None, max_length=128)
+
+
 def mac_file(fichier: MacFile) -> dict[str, Any]:
     """Un fichier du Mac, décrit comme un fichier du Drive : les règles de
     date, de tri et de dédoublonnage sont les mêmes.
@@ -725,9 +729,8 @@ def register_recovery_routes(
         )
         try:
             copy_video(drive, stockage, file_id, fichier, job_id)
-        except HTTPException as exc:
-            if exc.status_code != status.HTTP_409_CONFLICT:
-                db.supprimer_job(job_id)
+        except HTTPException:
+            db.discard_import_draft(job_id, owner_id, "drive")
             raise
         db.set_meeting_date(job_id, date or None)
         db.set_job_status(job_id, "recovered")
@@ -911,9 +914,8 @@ def register_recovery_routes(
         )
         try:
             send_bytes(stockage, job_id, piece)
-        except HTTPException as exc:
-            if exc.status_code != status.HTTP_409_CONFLICT:
-                db.supprimer_job(job_id)
+        except HTTPException:
+            db.discard_import_draft(job_id, owner_id, "odoo")
             raise
         db.set_meeting_date(job_id, date or None)
         db.set_job_status(job_id, "recovered")
@@ -1076,7 +1078,7 @@ def register_recovery_routes(
                 size_bytes=len(note["text"].encode()), name=note["title"], job_id=job_id, user_id=owner_id,
             )
         except Exception:
-            db.supprimer_job(job_id)
+            db.discard_import_draft(job_id, owner_id, "odoo_note")
             raise
         return {"job_id": job_id, "original": "left_in_odoo", "linked": bool(fiche), "recorded_at": date}
 
@@ -1128,7 +1130,7 @@ def register_recovery_routes(
             return "Le même fichier a déjà été récupéré."
         return None
 
-    def mac_upload(job_id: int, fichier: dict[str, Any]) -> dict[str, Any]:
+    def mac_upload(job_id: int, fichier: dict[str, Any], *, new_import: bool = False) -> dict[str, Any]:
         """Ouvre l'envoi de l'enregistrement : le navigateur envoie ensuite
         ses morceaux par la route de la vidéo, comme pour une nouvelle
         transcription."""
@@ -1141,7 +1143,7 @@ def register_recovery_routes(
             )
         except StockageIndisponible as exc:
             raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc)) from exc
-        upload_id = db.ouvrir_envoi_video(job_id, session, fichier["size"])
+        upload_id = db.ouvrir_envoi_video(job_id, session, fichier["size"], mac_import=new_import)
         return {"job_id": job_id, "upload": True, "morceau": MORCEAU, "upload_id": upload_id}
 
     @app.post("/api/recovery/mac")
@@ -1182,10 +1184,10 @@ def register_recovery_routes(
             db.set_meeting_date(job_id, date or None)
             db.set_job_status(job_id, "recovered")
         try:
-            return {**mac_upload(job_id, fichier), "recorded_at": date}
+            return {**mac_upload(job_id, fichier, new_import=True), "recorded_at": date}
         except HTTPException:
             if not job:
-                db.supprimer_job(job_id)
+                db.discard_import_draft(job_id, owner_id, "mac", checksum=fichier["checksum"])
             raise
 
     @app.post("/api/recovery/mac/attach")
@@ -1233,12 +1235,10 @@ def register_recovery_routes(
         return {"job_id": job["id"], "video": None if nouvelle else "attached", "original": "left_on_mac"}
 
     @app.post("/api/recovery/mac/abandon", status_code=status.HTTP_204_NO_CONTENT, response_class=Response)
-    def mac_abandon(payload: MacImport, owner_id: int = Depends(human_user)) -> Response:
-        """Un envoi qui n'aboutit pas ne laisse pas de réunion vide dans la
-        bibliothèque. Seule une réunion créée pour cet envoi, et restée
-        sans vidéo, est retirée."""
-        job = db.unfinished_mac_job(owner_id, mac_file(payload.file)["checksum"])
-        if job and int(job["id"]) == payload.job_id:
-            db.supprimer_job(int(job["id"]))
+    def mac_abandon(payload: MacAbandon, owner_id: int = Depends(human_user)) -> Response:
+        """A previous tab without an upload ID leaves its draft available for retry."""
+        if payload.upload_id and payload.job_id:
+            db.discard_import_draft(payload.job_id, owner_id, "mac", checksum=mac_file(payload.file)["checksum"],
+                                    upload_id=payload.upload_id)
         return Response(status_code=status.HTTP_204_NO_CONTENT)
 

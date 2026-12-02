@@ -155,7 +155,7 @@ def register_mobile_routes(
             session = storage().ouvrir_envoi(
                 f"transcript-{job_id}.{EXTENSIONS.get(mime, 'm4a')}", length, mime)
         except StockageIndisponible as exc:
-            db.supprimer_job(job_id)
+            db.discard_import_draft(job_id, owner_id, "mobile", checksum=sha256)
             raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc), headers=tus_headers) from exc
         db.ouvrir_envoi_video(job_id, session, length)
         return Response(status_code=status.HTTP_201_CREATED,
