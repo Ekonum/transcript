@@ -148,7 +148,7 @@ function macSource(fichiers) {
   const envoyer = async (vue, item, surProgression) => {
     if (!vue.upload) return vue;
     const { description, fichier } = fichiers.get(item.id);
-    await envoyerMorceaux(vue.job_id, fichier, vue.morceau, surProgression);
+    await envoyerMorceaux(vue.job_id, fichier, vue.morceau, surProgression, vue.upload_id);
     return api.macDone(description, vue.job_id);
   };
   return {
@@ -624,7 +624,7 @@ function resultMessage(vue, source) {
   const original = {
     trashed: 'original à la corbeille du Drive',
     kept: 'original gardé (droits insuffisants pour le retirer)',
-    kept_different: 'original gardé : il diffère de l’enregistrement déjà conservé',
+    kept_different: 'original gardé sur le Drive, la copie n’a pas été confirmée',
     left_in_odoo: source.left?.(vue.linked),
     left_on_mac: 'original laissé sur ton Mac',
   }[vue.original];

@@ -102,6 +102,18 @@ CREATE TABLE IF NOT EXISTS jobs (
 
 CREATE INDEX IF NOT EXISTS idx_jobs_owner ON jobs(owner_id, id DESC);
 
+CREATE TABLE IF NOT EXISTS client_errors (
+    id         INTEGER PRIMARY KEY,
+    owner_id   INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    job_id     INTEGER REFERENCES jobs(id) ON DELETE CASCADE,
+    stage      TEXT NOT NULL,
+    message    TEXT NOT NULL,
+    browser    TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_client_errors_created ON client_errors(created_at);
+CREATE INDEX IF NOT EXISTS idx_client_errors_owner ON client_errors(owner_id, id DESC);
+
 CREATE TABLE IF NOT EXISTS job_chunks (
     job_id       INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
     idx          INTEGER NOT NULL,
@@ -322,10 +334,14 @@ class Database:
             ("meeting_date", "TEXT"),
             ("video_file_id", "TEXT"),
             ("video_bytes", "INTEGER"),
+            # video_bytes is also the promised size of an active upload.
+            # Keep the size of the still-readable file separately.
+            ("video_stored_bytes", "INTEGER"),
             ("video_session", "TEXT"),
-            # Bytes already relayed to storage for the upload in progress:
-            # where a resumable (tus) upload picks up after a network cut.
+            # Last committed storage receipt shared by phone and browser.
             ("video_received", "INTEGER"),
+            # Public correlation ID, independent of the private storage URL.
+            ("video_upload_id", "TEXT"),
             ("video_uploaded_at", "TEXT"),
             ("video_lectures", "INTEGER NOT NULL DEFAULT 0"),
             ("archived_at", "TEXT"),
@@ -348,6 +364,14 @@ class Database:
                 "UPDATE jobs SET meeting_date = ? WHERE id = ?",
                 (meeting_date_utc(row["meeting_date"]), row["id"]),
             )
+
+        # A previous version already overwrote video_bytes for a replacement
+        # in progress. Only completed archives are safe to backfill locally.
+        conn.execute(
+            """UPDATE jobs SET video_stored_bytes = video_bytes
+               WHERE video_file_id IS NOT NULL AND video_session IS NULL
+                 AND video_bytes > 0 AND video_stored_bytes IS NULL"""
+        )
 
     def _ensure_column(self, conn, table: str, column: str, ddl: str) -> None:
         """Ajout de colonne idempotent — le pendant du helper de sync-hub.
@@ -376,6 +400,29 @@ class Database:
         conn = self._conn()
         with conn:
             yield conn
+
+    def record_client_error(self, owner_id: int, job_id: int | None, stage: str,
+                            message: str, browser: str) -> int | None:
+        with self.connect() as conn:
+            # The browser may report before a job exists. It can only attach
+            # a diagnostic to its own job, even while a job is being deleted.
+            linked = conn.execute(
+                """INSERT INTO client_errors(owner_id, job_id, stage, message, browser)
+                   VALUES (?, (SELECT id FROM jobs WHERE id = ? AND owner_id = ?), ?, ?, ?)
+                   RETURNING job_id""",
+                (owner_id, job_id, owner_id, stage, message, browser),
+            ).fetchone()["job_id"]
+            conn.execute(
+                """DELETE FROM client_errors WHERE owner_id = ? AND id <= (
+                     SELECT id FROM client_errors WHERE owner_id = ?
+                     ORDER BY id DESC LIMIT 1 OFFSET 200
+                   )""", (owner_id, owner_id),
+            )
+            return linked
+
+    def purge_client_errors(self) -> None:
+        with self.connect() as conn:
+            conn.execute("DELETE FROM client_errors WHERE created_at <= datetime('now', '-30 days')")
 
     # -- utilisateurs --------------------------------------------------
 
@@ -772,28 +819,35 @@ class Database:
             conn.execute("DELETE FROM segments_fts WHERE job_id = ?", (job_id,))
             conn.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
 
-    def ouvrir_envoi_video(self, job_id: int, session: str, taille: int) -> None:
+    def ouvrir_envoi_video(self, job_id: int, session: str, taille: int) -> str:
         """La vidéo déjà là, s'il y en a une, reste lisible jusqu'à ce que
         la nouvelle soit entière : un envoi abandonné ne la perd pas."""
+        upload_id = secrets.token_hex(16)
         with self.connect() as conn:
             conn.execute(
-                "UPDATE jobs SET video_session = ?, video_bytes = ? WHERE id = ?",
-                (session, int(taille), job_id),
+                "UPDATE jobs SET video_session = ?, video_bytes = ?, video_received = 0, "
+                "video_upload_id = ? WHERE id = ?", (session, int(taille), upload_id, job_id),
             )
+        return upload_id
 
-    def terminer_envoi_video(self, job_id: int, fichier_id: str) -> str | None:
-        """Rend l'identifiant de la vidéo remplacée, à effacer du stockage."""
+    def attach_recovered_video(self, job_id: int, file_id: str, size: int) -> bool:
+        """Publish a server-side copy only while the meeting still has no recording."""
         with self.connect() as conn:
-            ancienne = conn.execute(
-                "SELECT video_file_id FROM jobs WHERE id = ?", (job_id,)
-            ).fetchone()
-            conn.execute(
-                "UPDATE jobs SET video_file_id = ?, video_session = NULL, "
-                "video_uploaded_at = ? WHERE id = ?",
-                (fichier_id, datetime.now().isoformat(timespec="seconds"), job_id),
+            result = conn.execute(
+                "UPDATE jobs SET video_file_id = ?, video_stored_bytes = NULLIF(?, 0), "
+                "video_bytes = ?, video_session = NULL, video_received = NULL, video_upload_id = NULL, "
+                "video_uploaded_at = ? WHERE id = ? AND video_file_id IS NULL AND video_session IS NULL",
+                (file_id, size, size, datetime.now().isoformat(timespec="seconds"), job_id),
             )
-        precedente = ancienne["video_file_id"] if ancienne else None
-        return precedente if precedente and precedente != fichier_id else None
+            return result.rowcount == 1
+
+    def remember_stored_size(self, job_id: int, file_id: str, size: int) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                """UPDATE jobs SET video_stored_bytes = ?
+                   WHERE id = ? AND video_file_id = ? AND video_stored_bytes IS NULL""",
+                (size, job_id, file_id),
+            )
 
     def compter_lecture_video(self, job_id: int) -> None:
         """Chaque lecture est comptée : en stockage froid, c'est elle qui
@@ -1439,14 +1493,30 @@ class Database:
             row = conn.execute(
                 "SELECT * FROM jobs WHERE owner_id = ? AND deleted_at IS NULL "
                 "AND json_extract(context_json, '$.recovered_from') = 'mobile' "
-                "AND json_extract(context_json, '$.checksum') = ? ORDER BY id LIMIT 1",
+                "AND json_extract(context_json, '$.checksum') = ? "
+                "ORDER BY (video_file_id IS NOT NULL AND video_session IS NULL) DESC, "
+                "(video_session IS NOT NULL) DESC, id LIMIT 1",
                 (owner_id, sha256),
             ).fetchone()
         return dict(row) if row else None
 
-    def set_video_received(self, job_id: int, received: int) -> None:
+    def record_upload_receipt(
+        self, job_id: int, session: str, previous: int, received: int, file_id: str | None,
+    ) -> bool:
+        """Commit a receipt only if no concurrent request has advanced or replaced this upload."""
         with self.connect() as conn:
-            conn.execute("UPDATE jobs SET video_received = ? WHERE id = ?", (int(received), job_id))
+            result = conn.execute(
+                "UPDATE jobs SET video_received = ?, "
+                "video_file_id = COALESCE(?, video_file_id), "
+                "video_stored_bytes = COALESCE(?, video_stored_bytes), "
+                "video_uploaded_at = COALESCE(?, video_uploaded_at), "
+                "video_session = ? "
+                "WHERE id = ? AND video_session = ? AND COALESCE(video_received, 0) = ?",
+                (received, file_id, received if file_id else None,
+                 datetime.now().isoformat(timespec="seconds") if file_id else None,
+                 None if file_id else session, job_id, session, previous),
+            )
+            return result.rowcount == 1
 
     def unfinished_mac_job(self, owner_id: int, checksum: str) -> dict[str, Any] | None:
         """La réunion créée pour un envoi depuis le Mac et restée sans
@@ -1467,7 +1537,7 @@ class Database:
         sous un autre chemin (l'app macOS, un envoi à la main)."""
         with self.connect() as conn:
             rows = conn.execute(
-                "SELECT id, owner_id, filename, duration_seconds, video_bytes, "
+                "SELECT id, owner_id, filename, duration_seconds, video_stored_bytes AS video_bytes, "
                 "COALESCE(meeting_date, created_at) AS quand FROM jobs"
             ).fetchall()
         return [dict(r) for r in rows]

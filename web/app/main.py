@@ -22,8 +22,10 @@ import secrets
 import html
 import logging
 import os
+import sqlite3
 import time
 import unicodedata
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from functools import cache
 from pathlib import Path
@@ -63,15 +65,16 @@ from .oidc import OidcLogin, pkce_pair, safe_next
 from .mobile import register_mobile_routes
 from .user_identity import IdentityConflict
 from .chatter import ChatterError, composer
+from .client_diagnostics import browser_family, error_summary
 from .coffre import Coffre, CoffreIndisponible
 from . import dashboard
 from .db import Database
 from .fx import EuroRate
 from .odoo import OdooGateway, OdooUnavailable
-from .secrets import BrokerAuth, GeminiKey, SecretError
+from .secrets import BrokerAuth, GeminiGrantKey, GeminiKey, SecretError
 from .identite import IdentiteGoogle
 from .recovery import register_recovery_routes
-from .stockage import MORCEAU, PORTEE as PORTEE_DRIVE, DriveStockage, StockageIndisponible
+from .stockage import MORCEAU, PORTEE as PORTEE_DRIVE, DriveStockage, StockageIndisponible, UploadProgress
 from .enqueteur import MODELE_ENQUETE, Conclusion, enqueter, enqueter_confirme
 from .sonde import FENETRE_SECONDES, identifier
 from .openai_context import SolContextConnection
@@ -239,9 +242,8 @@ class Reenrichissement(BaseModel):
 
 
 class ClientError(BaseModel):
-    job_id: int | None = None
+    job_id: int | None = Field(default=None, ge=1, le=2**63 - 1)
     stage: str = Field(default="", max_length=40)
-    file_name: str = Field(default="", max_length=500)
     message: str = Field(default="", max_length=4000)
 
 
@@ -336,19 +338,15 @@ def create_app(
     config = settings or Settings.from_env()
     db = database or Database(config.db_path)
     # One broker identity for every vault read: Gemini key, Google client.
-    broker_auth = BrokerAuth(
-        static_token=config.broker_token,
-        client_id=config.broker_client_id,
-        client_secret=config.broker_client_secret,
-        token_url=config.broker_token_url,
-    )
-    keys = gemini_key or GeminiKey(
-        url=config.broker_url,
-        auth=broker_auth,
-        item=config.broker_item,
-        field=config.broker_field,
-        static_key=config.dev_api_key,
-    )
+    broker_auth = BrokerAuth.from_settings(config)
+    if config.gemini_key_source == "portal":
+        keys = gemini_key or GeminiGrantKey(url=config.broker_url, auth=broker_auth)
+    elif config.gemini_key_source == "vault":
+        keys = gemini_key or GeminiKey(url=config.broker_url, auth=broker_auth,
+                                      item=config.broker_item, field=config.broker_field,
+                                      static_key=config.dev_api_key if config.dev_mode else "")
+    else:
+        raise RuntimeError("EKOVIDEO_GEMINI_KEY_SOURCE doit valoir vault ou portal.")
     openai_keys = openai_key or GeminiKey(
         url=config.broker_url, auth=broker_auth, item=config.openai_item,
         field="Clé API", static_key=config.dev_openai_key,
@@ -484,7 +482,25 @@ def create_app(
     # embarque `dist`. En développement on lance plutôt `npm run dev`,
     # qui sert le client et relaie /api ici.
     static_dir = Path(__file__).resolve().parent.parent / "client" / "dist"
-    app = FastAPI(title="EkoVideo", version="1.0")
+
+    async def expire_client_errors() -> None:
+        while True:
+            try:
+                await asyncio.to_thread(db.purge_client_errors)
+            except sqlite3.Error:
+                log.exception("Impossible de purger les diagnostics du navigateur.")
+            await asyncio.sleep(24 * 3600)
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        async with asyncio.TaskGroup() as group:
+            expiry = group.create_task(expire_client_errors())
+            try:
+                yield
+            finally:
+                expiry.cancel()
+
+    app = FastAPI(title="EkoVideo", version="1.0", lifespan=lifespan)
     app.state.settings = config
     app.state.db = db
     app.state.keys = keys
@@ -953,15 +969,14 @@ def create_app(
     def client_error(
         report: ClientError, request: Request, owner_id: int = Depends(current_user)
     ) -> Response:
-        """Ce que le navigateur a vu échouer, dans les journaux du serveur.
-
-        Une erreur d'encodage ou d'envoi n'arrive jamais jusqu'ici d'elle-
-        même : sans ce relais, on ne sait d'un « network error » que ce
-        qu'en dit la personne qui l'a eu."""
+        """Retient les diagnostics techniques sur les échecs locaux."""
+        stage = report.stage if report.stage in {"archivage", "compression", "encodage", "envoi"} else "inconnue"
+        message = error_summary(report.message)
+        browser = browser_family(request.headers.get("user-agent", ""))
+        job_id = db.record_client_error(owner_id, report.job_id, stage, message, browser)
         log.warning(
-            "erreur navigateur : utilisateur=%s job=%s étape=%s fichier=%s message=%s agent=%s",
-            owner_id, report.job_id, report.stage, report.file_name[:120],
-            report.message[:500], request.headers.get("user-agent", "")[:160],
+            "erreur navigateur : utilisateur=%s job=%s étape=%s message=%s navigateur=%s",
+            owner_id, job_id, stage, message, browser,
         )
         return Response(status_code=status.HTTP_204_NO_CONTENT)
 
@@ -1151,16 +1166,60 @@ def create_app(
             )
         except StockageIndisponible as exc:
             raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc)) from exc
-        db.ouvrir_envoi_video(job_id, session, payload.taille)
-        return {"morceau": MORCEAU}
+        upload_id = db.ouvrir_envoi_video(job_id, session, payload.taille)
+        return {"morceau": MORCEAU, "upload_id": upload_id}
+
+    def check_archive_upload(job: dict, upload_id: str | None) -> None:
+        if upload_id is not None and job["video_upload_id"] != upload_id:
+            raise HTTPException(status.HTTP_409_CONFLICT, "Un nouvel envoi a remplacé celui-ci.")
+
+    def commit_archive_progress(job: dict, progress: UploadProgress) -> dict:
+        total = int(job["video_bytes"])
+        if not 0 <= progress.offset <= total or bool(progress.file_id) != (progress.offset == total):
+            raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Le stockage n’a pas confirmé le fichier attendu.")
+        if not db.record_upload_receipt(job["id"], job["video_session"], int(job["video_received"] or 0),
+                                        progress.offset, progress.file_id):
+            raise HTTPException(status.HTTP_409_CONFLICT, "La position de l’envoi a changé.")
+        old_file = job["video_file_id"]
+        if progress.file_id and old_file and old_file != progress.file_id:
+            try:
+                stockage().supprimer(old_file)
+            except StockageIndisponible as exc:
+                log.warning("vidéo %s remplacée mais gardée (réunion %s) : %s", old_file, job["id"], exc)
+        return {"recu": progress.offset, "total": total, "termine": bool(progress.file_id)}
+
+    def known_archive_progress(job: dict) -> dict:
+        total = int(job["video_bytes"] or 0)
+        completed = bool(job["video_file_id"] and not job["video_session"])
+        return {"recu": total if completed else int(job["video_received"] or 0),
+                "total": total, "termine": completed}
+
+    @app.post("/api/jobs/{job_id}/video/progress")
+    def archive_progress(job_id: int, request: Request, owner_id: int = Depends(current_user)) -> dict:
+        job = owned_job(job_id, owner_id)
+        upload_id = request.headers.get("X-Archive-Upload")
+        if not upload_id:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "Identifiant d’envoi requis.")
+        check_archive_upload(job, upload_id)
+        if not job["video_session"]:
+            return known_archive_progress(job)
+        try:
+            progress = stockage().upload_progress(job["video_session"], int(job["video_bytes"]))
+        except StockageIndisponible as exc:
+            raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc)) from exc
+        return commit_archive_progress(job, progress)
 
     @app.put("/api/jobs/{job_id}/video")
     async def envoyer_morceau_video(
         job_id: int, debut: int, request: Request, owner_id: int = Depends(current_user)
     ) -> dict:
         job = owned_job(job_id, owner_id)
+        upload_id = request.headers.get("X-Archive-Upload")
+        check_archive_upload(job, upload_id)
         session = job["video_session"]
         if not session:
+            if upload_id and job["video_file_id"]:
+                return known_archive_progress(job)
             raise HTTPException(
                 status.HTTP_409_CONFLICT, "Aucun envoi de vidéo en cours pour cette réunion."
             )
@@ -1171,24 +1230,36 @@ def create_app(
                 f"Morceau vide ou trop gros (au plus {MORCEAU // (1024 * 1024)} Mio).",
             )
         total = int(job["video_bytes"] or 0)
+        end = debut + len(octets)
+        if debut < 0 or end > total:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "Morceau hors de la taille annoncée.")
         try:
-            fichier_id = await asyncio.to_thread(
-                stockage().envoyer_morceau, session, debut, octets, total
-            )
+            # An old browser may already have sent chunks before the server
+            # was upgraded. Its database row has no confirmed offset yet.
+            if job["video_received"] is None:
+                observed = await asyncio.to_thread(stockage().upload_progress, session, total)
+                state = await asyncio.to_thread(commit_archive_progress, job, observed)
+                if state["termine"]:
+                    return state
+                job["video_received"] = observed.offset
+            received = int(job["video_received"])
+            if debut > received:
+                raise HTTPException(status.HTTP_409_CONFLICT, "Des octets précédents manquent.")
+            if end <= received:
+                return known_archive_progress(job)
+            # An older tab repeats a whole chunk after a lost response.
+            # Keep its already stored prefix and send just the missing bytes.
+            remaining = octets[received - debut:]
+            progress = await asyncio.to_thread(stockage().upload_chunk, session, received, remaining, total)
+            if not received <= progress.offset <= end:
+                raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Le stockage a renvoyé une position incohérente.")
+            state = await asyncio.to_thread(commit_archive_progress, job, progress)
         except StockageIndisponible as exc:
             raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc)) from exc
-        if fichier_id:
-            remplacee = db.terminer_envoi_video(job_id, fichier_id)
-            # L'ancienne n'est effacée qu'une fois la nouvelle entière. Si
-            # le stockage refuse, la réunion est à jour quand même : on le
-            # note pour la retrouver, sans faire échouer l'envoi.
-            if remplacee:
-                try:
-                    await asyncio.to_thread(stockage().supprimer, remplacee)
-                except StockageIndisponible as exc:
-                    log.warning("vidéo %s remplacée mais gardée (réunion %s) : %s",
-                                remplacee, job_id, exc)
-        return {"recu": debut + len(octets), "total": total, "termine": bool(fichier_id)}
+        if not upload_id and progress.offset < end:
+            # Old clients advance a full chunk on any HTTP success.
+            raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Morceau reçu en partie. Réessayer.")
+        return state
 
     @app.get("/api/jobs/{job_id}/video")
     def lire_video(
@@ -1215,6 +1286,8 @@ def create_app(
         traitement = "processing" in (
             request.headers.get("x-video-purpose"), request.query_params.get("purpose"),
         )
+        if job["video_stored_bytes"] is None and (size := reponse.file_size) is not None:
+            db.remember_stored_size(job_id, job["video_file_id"], size)
         if plage in ("", "bytes=0-") and not traitement:
             db.compter_lecture_video(job_id)
         return StreamingResponse(
@@ -1278,9 +1351,10 @@ def create_app(
                 "archived_at": job["archived_at"],
                 "deleted_at": job["deleted_at"],
                 "meeting_date": job["meeting_date"],
-                # De quoi retraiter depuis la liste : la vidéo stockée est
-                # relue par le navigateur, qui doit en connaître le poids.
-                "video_bytes": job["video_bytes"] if job["video_file_id"] else None,
+                # Une archive ancienne peut rester lisible avant que sa
+                # taille soit retrouvée lors d'une lecture.
+                "has_video": bool(job["video_file_id"]),
+                "video_bytes": job["video_stored_bytes"],
                 "reprocessable": job["status"] in REPROCESSABLE and not job["transcript"],
                 # Seulement pour ce qui tourne encore : la bibliothèque
                 # montre une réunion en cours progresser pendant qu'on en
@@ -1352,7 +1426,7 @@ def create_app(
             "video": {
                 "presente": bool(job["video_file_id"]),
                 "en_cours": bool(job["video_session"]),
-                "octets": job["video_bytes"],
+                "octets": job["video_stored_bytes"],
                 "deposee_le": job["video_uploaded_at"],
                 "lectures": job["video_lectures"] or 0,
             },

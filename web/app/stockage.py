@@ -22,10 +22,12 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
+from http.client import HTTPException
 from typing import Any, Callable, Iterator
 
 log = logging.getLogger("ekovideo.web")
@@ -45,6 +47,14 @@ class StockageIndisponible(RuntimeError):
     """Le stockage vidéo n'est pas configuré ou ne répond pas."""
 
 
+@dataclass(frozen=True, slots=True)
+class UploadProgress:
+    """Total bytes accepted by storage; the final receipt also identifies the file."""
+
+    offset: int
+    file_id: str | None = None
+
+
 @dataclass(slots=True)
 class Plage:
     """Une réponse de lecture : statut, en-têtes à relayer, et le flux."""
@@ -52,6 +62,27 @@ class Plage:
     statut: int
     entetes: dict[str, str]
     flux: Iterator[bytes]
+
+    @property
+    def file_size(self) -> int | None:
+        """Recover the full object size from a normal media read, without an extra request."""
+        headers = {key.lower(): value.strip() for key, value in self.entetes.items()}
+        length = headers.get("content-length")
+        if self.statut == 200 and "content-range" not in headers:
+            if not length or not re.fullmatch(r"[0-9]{1,19}", length):
+                return None
+            size = int(length)
+        elif self.statut == 206:
+            match = re.fullmatch(r"bytes ([0-9]{1,19})-([0-9]{1,19})/([0-9]{1,19})",
+                                 headers.get("content-range", ""), re.IGNORECASE)
+            if not match:
+                return None
+            start, end, size = map(int, match.groups())
+            if not start <= end < size or (length is not None and length != str(end - start + 1)):
+                return None
+        else:
+            return None
+        return size if 0 < size < 2**63 else None
 
 
 class DriveStockage:
@@ -123,7 +154,7 @@ class DriveStockage:
         metadonnees = json.dumps({"name": nom, "parents": [self._dossier]}).encode()
         reponse = self._requete(
             "POST",
-            f"{ENVOI_URL}?uploadType=resumable&supportsAllDrives=true",
+            f"{ENVOI_URL}?uploadType=resumable&supportsAllDrives=true&fields=id,size",
             corps=metadonnees,
             type_="application/json; charset=UTF-8",
             entetes={
@@ -142,19 +173,49 @@ class DriveStockage:
     ) -> str | None:
         """Relaie un morceau. Rend l'identifiant du fichier une fois le
         dernier morceau reçu, ``None`` tant qu'il en manque."""
-        fin = debut + len(octets) - 1
-        reponse = self._requete(
-            "PUT",
-            session,
-            corps=octets,
-            entetes={"Content-Range": f"bytes {debut}-{fin}/{int(total)}"},
-            auth=False,  # la session porte déjà l'autorisation
-        )
-        with reponse:
-            if getattr(reponse, "code", getattr(reponse, "status", 200)) == 308:
-                return None
-            fichier = json.loads(reponse.read().decode("utf-8") or "{}")
-        return str(fichier.get("id") or "") or None
+        return self.upload_chunk(session, debut, octets, total).file_id
+
+    def upload_chunk(self, session: str, start: int, data: bytes, total: int) -> UploadProgress:
+        end = start + len(data) - 1
+        return self._upload_receipt(session, data, f"bytes {start}-{end}/{total}", total)
+
+    def upload_progress(self, session: str, total: int) -> UploadProgress:
+        """Ask Drive what survived an interrupted request, including a lost final response."""
+        return self._upload_receipt(session, b"", f"bytes */{total}", total)
+
+    def _upload_receipt(self, session: str, data: bytes, content_range: str, total: int) -> UploadProgress:
+        try:
+            with self._requete("PUT", session, corps=data, entetes={"Content-Range": content_range},
+                               auth=False) as response:
+                status = response.status
+                if status == 308:
+                    accepted = response.headers.get("Range")
+                    if accepted is None:
+                        return UploadProgress(0)
+                    match = re.fullmatch(r"bytes=0-([0-9]{1,19})", accepted.strip(), re.IGNORECASE)
+                    if not match or int(match[1]) + 1 >= total:
+                        raise StockageIndisponible("Plage d’envoi Drive incohérente.")
+                    return UploadProgress(int(match[1]) + 1)
+                if status not in (200, 201):
+                    raise StockageIndisponible(f"Réponse d’envoi Drive inattendue ({status}).")
+                metadata = json.load(response)
+            if not isinstance(metadata, dict) or not isinstance(metadata.get("id"), str) or not metadata["id"]:
+                raise StockageIndisponible("Drive n’a pas confirmé le fichier enregistré.")
+            file_id = metadata["id"]
+            if not data and "size" not in metadata:
+                # Older sessions did not request size. A status probe can
+                # finalize an upload locally, so verify its length first.
+                url = f"{FICHIERS_URL}/{urllib.parse.quote(file_id, safe='')}?supportsAllDrives=true&fields=size"
+                with self._requete("GET", url) as response:
+                    size_metadata = json.load(response)
+                if not isinstance(size_metadata, dict) or "size" not in size_metadata:
+                    raise StockageIndisponible("Drive n’a pas confirmé la taille du fichier.")
+                metadata["size"] = size_metadata["size"]
+        except (OSError, HTTPException, ValueError) as exc:
+            raise StockageIndisponible("Accusé de réception Drive illisible.") from exc
+        if "size" in metadata and str(metadata["size"]) != str(total):
+            raise StockageIndisponible("La taille du fichier enregistré ne correspond pas à l’envoi.")
+        return UploadProgress(total, file_id)
 
     def lire(self, fichier_id: str, plage: str = "") -> Plage:
         """Flux d'une plage du fichier — le lecteur vidéo demande des
