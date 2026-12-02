@@ -2,10 +2,14 @@
 
 import base64
 import hashlib
+import io
+import json
 import tempfile
 import unittest
+import urllib.error
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 from fastapi.testclient import TestClient
 
@@ -14,12 +18,35 @@ from .test_keycloak_identity import AUDIENCE, ISSUER, SignedTokens
 from app.db import Database
 from app.main import create_app
 from app.mobile import PIECE_ALIGNMENT
+from app.stockage import DriveStockage, UploadProgress
 
 DEVICE = "ekonum-device"
 
 
 def meta(**values):
     return ",".join(f"{k} {base64.b64encode(v.encode()).decode()}" for k, v in values.items())
+
+
+def reply(status, headers=None, **metadata):
+    response = io.BytesIO(json.dumps(metadata).encode())
+    response.status = status
+    response.headers = headers or {}
+    return response
+
+
+class MobileStorage(FauxStockage):
+    def __init__(self):
+        super().__init__()
+        self.file_ids = {}
+
+    def upload_chunk(self, session, start, data, total):
+        file_id = self.envoyer_morceau(session, start, data, total)
+        if file_id:
+            self.file_ids[session] = file_id
+        return self.upload_progress(session, total)
+
+    def upload_progress(self, session, total):
+        return UploadProgress(len(self.sessions[session]), self.file_ids.get(session))
 
 
 class MobileRecordingTests(unittest.TestCase):
@@ -30,7 +57,7 @@ class MobileRecordingTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup)
         self.db = Database(Path(tmp.name) / "t.db")
-        self.drive = FauxStockage()
+        self.drive = MobileStorage()
         self.settings = _settings(Path(tmp.name), dev_mode=False, auth_mode="keycloak-jwt",
                                   keycloak_issuer=ISSUER, keycloak_audience=AUDIENCE,
                                   keycloak_authorized_party="interactive-test",
@@ -61,9 +88,118 @@ class MobileRecordingTests(unittest.TestCase):
             headers["Upload-Checksum"] = "sha256 " + base64.b64encode(hashlib.sha256(piece).digest()).decode()
         return client.patch(location, headers=headers, content=piece)
 
+    def use_drive_replies(self, *replies):
+        requests = Mock(side_effect=[
+            reply(200, {"Location": "https://drive.example.test/upload/session"}), *replies,
+        ])
+        self.drive = DriveStockage(lambda: "fake-drive-token", "fake-folder", opener=requests)
+        return requests
+
+    def test_partial_drive_range_resumes_at_the_confirmed_byte(self):
+        # A partial receipt can end before a 256 KiB chunk boundary.
+        partial = 12345
+        ack = {"Range": f"bytes=0-{partial - 1}"}
+        requests = self.use_drive_replies(
+            reply(308, ack), reply(308, ack), reply(201, id="whole-file", size=str(len(self.audio))),
+        )
+        with self.client() as client:
+            location = self.create(client).headers["Location"]
+            incomplete = self.patch(client, location, 0, self.audio[:PIECE_ALIGNMENT])
+            self.assertEqual(incomplete.status_code, 502)
+            self.assertEqual(incomplete.headers["Upload-Offset"], str(partial))
+            head = client.head(location, headers=self.auth())
+            self.assertEqual(head.headers["Upload-Offset"], str(partial))
+            self.assertEqual(client.post(location + "/done", headers=self.auth()).status_code, 409)
+            self.assertEqual(self.patch(client, location, partial, self.audio[partial:]).status_code, 204)
+            self.assertEqual(client.post(location + "/done", headers=self.auth()).status_code, 200)
+        probe, resume = [call.args[0] for call in requests.call_args_list[-2:]]
+        self.assertEqual(probe.get_header("Content-range"), f"bytes */{len(self.audio)}")
+        self.assertEqual(probe.data, b"")
+        self.assertEqual(resume.data, self.audio[partial:])
+
+    def test_drive_308_without_range_acknowledges_zero_bytes(self):
+        self.use_drive_replies(reply(308), reply(308))
+        with self.client() as client:
+            location = self.create(client).headers["Location"]
+            incomplete = self.patch(client, location, 0, self.audio[:PIECE_ALIGNMENT])
+            self.assertEqual(incomplete.status_code, 502)
+            self.assertEqual(client.head(location, headers=self.auth()).headers["Upload-Offset"], "0")
+
+    def test_head_finds_the_completed_file_after_the_final_drive_reply_is_lost(self):
+        self.use_drive_replies(
+            urllib.error.URLError("connection lost"),
+            reply(200, id="whole-file", size=str(len(self.audio))),
+        )
+        with self.client() as client:
+            location = self.create(client).headers["Location"]
+            self.assertEqual(self.patch(client, location, 0, self.audio).status_code, 502)
+            self.assertEqual(client.post(location + "/done", headers=self.auth()).status_code, 409)
+            self.assertEqual(client.head(location, headers=self.auth()).headers["Upload-Offset"], str(len(self.audio)))
+            self.assertEqual(client.post(location + "/done", headers=self.auth()).status_code, 200)
+            # Completed uploads are durable; another HEAD needs no storage request.
+            self.assertEqual(client.head(location, headers=self.auth()).status_code, 200)
+
+    def test_head_recovers_the_partial_offset_after_an_interrupted_drive_request(self):
+        requests = self.use_drive_replies(
+            ConnectionResetError("connection reset"),
+            reply(308, {"Range": "bytes=0-679"}),
+            reply(201, id="whole-file", size=str(len(self.audio))),
+        )
+        with self.client() as client:
+            location = self.create(client).headers["Location"]
+            self.assertEqual(self.patch(client, location, 0, self.audio[:PIECE_ALIGNMENT]).status_code, 502)
+            self.assertEqual(client.head(location, headers=self.auth()).headers["Upload-Offset"], "680")
+            self.assertEqual(self.patch(client, location, 680, self.audio[680:]).status_code, 204)
+            self.assertEqual(client.post(location + "/done", headers=self.auth()).status_code, 200)
+        self.assertEqual(requests.call_args.args[0].data, self.audio[680:])
+
+    def test_head_checks_the_size_of_an_old_session_before_confirming_it(self):
+        requests = self.use_drive_replies(
+            reply(200, id="older-file"), reply(200, size="2"),
+            reply(200, id="older-file"), reply(200, size=str(len(self.audio))),
+        )
+        with self.client() as client:
+            location = self.create(client).headers["Location"]
+            self.assertEqual(client.head(location, headers=self.auth()).status_code, 502)
+            self.assertEqual(client.post(location + "/done", headers=self.auth()).status_code, 409)
+            self.assertEqual(client.head(location, headers=self.auth()).headers["Upload-Offset"], str(len(self.audio)))
+            self.assertEqual(client.post(location + "/done", headers=self.auth()).status_code, 200)
+        metadata_read = requests.call_args.args[0]
+        self.assertEqual(metadata_read.get_method(), "GET")
+        self.assertIn("/older-file?supportsAllDrives=true&fields=size", metadata_read.full_url)
+
+    def test_invalid_remote_progress_never_produces_a_receipt(self):
+        invalid_replies = (
+            reply(308, {"Range": "bytes=490-1023"}),
+            reply(308, {"Range": f"bytes=0-{len(self.audio) - 1}"}),
+            reply(200, id="short-file", size="5"),
+            reply(200, size=str(len(self.audio))),
+        )
+        self.use_drive_replies(*invalid_replies)
+        with self.client() as client:
+            location = self.create(client).headers["Location"]
+            for invalid in invalid_replies:
+                with self.subTest(status=invalid.status, headers=invalid.headers):
+                    self.assertEqual(client.head(location, headers=self.auth()).status_code, 502)
+                    self.assertEqual(client.post(location + "/done", headers=self.auth()).status_code, 409)
+
+    def test_delayed_status_probe_cannot_rewind_another_upload_receipt(self):
+        with self.client() as client:
+            location = self.create(client).headers["Location"]
+            job_id = int(location.rsplit("/", 1)[1])
+            session = self.db.get_job(job_id)["video_session"]
+
+            def delayed_progress(*_):
+                self.assertTrue(self.db.record_mobile_receipt(job_id, session, 0, PIECE_ALIGNMENT, None))
+                return UploadProgress(0)
+
+            with patch.object(self.drive, "upload_progress", side_effect=delayed_progress):
+                self.assertEqual(client.head(location, headers=self.auth()).headers["Upload-Offset"], str(PIECE_ALIGNMENT))
+
     def test_options_announce_tus_and_its_extensions(self):
         with self.client() as client:
             r = client.options("/api/mobile/recordings")
+        self.assertEqual(r.status_code, 204)
         self.assertEqual(r.headers["Tus-Version"], "1.0.0")
         self.assertEqual(r.headers["Tus-Extension"], "creation,checksum")
 
@@ -99,6 +235,34 @@ class MobileRecordingTests(unittest.TestCase):
             r = client.patch(location, headers=headers, content=self.audio[:PIECE_ALIGNMENT])
             self.assertEqual(r.status_code, 460)
             self.assertEqual(client.head(location, headers=self.auth()).headers["Upload-Offset"], "0")
+
+    def test_final_piece_can_be_retried_until_storage_confirms_the_file(self):
+        first = self.audio[:PIECE_ALIGNMENT]
+        last = self.audio[PIECE_ALIGNMENT:]
+        with self.client() as client:
+            location = self.create(client).headers["Location"]
+            self.assertEqual(self.patch(client, location, 0, first).status_code, 204)
+            with patch.object(self.drive, "envoyer_morceau", return_value=None):
+                result = self.patch(client, location, len(first), last)
+            self.assertEqual(result.status_code, 502)
+            self.assertEqual(client.head(location, headers=self.auth()).headers["Upload-Offset"], str(len(first)))
+            self.assertEqual(client.post(location + "/done", headers=self.auth()).status_code, 409)
+
+            self.assertEqual(self.patch(client, location, len(first), last).status_code, 204)
+            self.assertEqual(client.head(location, headers=self.auth()).headers["Upload-Offset"], str(len(self.audio)))
+            receipt = client.post(location + "/done", headers=self.auth())
+            self.assertEqual(receipt.status_code, 200)
+            self.assertEqual(receipt.json()["received_bytes"], len(self.audio))
+            self.assertEqual(self.drive.fichiers["drive-1"], self.audio)
+
+    def test_early_storage_completion_cannot_confirm_a_truncated_recording(self):
+        with self.client() as client:
+            location = self.create(client).headers["Location"]
+            with patch.object(self.drive, "upload_chunk", return_value=UploadProgress(len(self.audio), "early-id")):
+                result = self.patch(client, location, 0, self.audio[:PIECE_ALIGNMENT])
+            self.assertEqual(result.status_code, 502)
+            self.assertEqual(client.head(location, headers=self.auth()).headers["Upload-Offset"], "0")
+            self.assertEqual(client.post(location + "/done", headers=self.auth()).status_code, 409)
 
     def test_unaligned_middle_piece_is_refused(self):
         with self.client() as client:
@@ -142,4 +306,6 @@ class MobileRecordingTests(unittest.TestCase):
 
     def test_no_mobile_routes_in_access_mode(self):
         with TestClient(create_app(_settings(Path(tempfile.mkdtemp())), database=self.db)) as client:
-            self.assertNotIn(client.options("/api/mobile/recordings").status_code, (200, 204))
+            result = client.options("/api/mobile/recordings")
+            self.assertNotIn(result.status_code, (200, 204))
+            self.assertNotIn("Tus-Version", result.headers)

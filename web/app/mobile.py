@@ -18,6 +18,7 @@ HEAD after a network cut tells the phone where to resume.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 import hashlib
@@ -157,7 +158,6 @@ def register_mobile_routes(
             db.supprimer_job(job_id)
             raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc), headers=tus_headers) from exc
         db.ouvrir_envoi_video(job_id, session, length)
-        db.set_video_received(job_id, 0)
         return Response(status_code=status.HTTP_201_CREATED,
                         headers={**tus_headers, "Location": f"{base}/{job_id}"})
 
@@ -166,9 +166,22 @@ def register_mobile_routes(
         owner_id = device_user(request)
         check_tus(request)
         job = own_recording(job_id, owner_id)
+        total = int(job["video_bytes"] or 0)
+        received = offset_of(job)
+        if job["video_session"]:
+            try:
+                progress = storage().upload_progress(job["video_session"], total)
+            except StockageIndisponible as exc:
+                raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc), headers=tus_headers) from exc
+            if db.record_mobile_receipt(job_id, job["video_session"], received,
+                                        progress.offset, progress.file_id):
+                received = progress.offset
+            else:
+                latest = own_recording(job_id, owner_id)
+                total, received = int(latest["video_bytes"] or 0), offset_of(latest)
         return Response(status_code=status.HTTP_200_OK, headers={
-            **tus_headers, "Upload-Offset": str(offset_of(job)),
-            "Upload-Length": str(int(job["video_bytes"] or 0)), "Cache-Control": "no-store",
+            **tus_headers, "Upload-Offset": str(received),
+            "Upload-Length": str(total), "Cache-Control": "no-store",
         })
 
     @app.patch(f"{base}/{{job_id}}", include_in_schema=False)
@@ -208,14 +221,22 @@ def register_mobile_routes(
         if not job["video_session"]:
             raise HTTPException(status.HTTP_409_CONFLICT, "Aucun envoi en cours.", headers=tus_headers)
         try:
-            file_id = storage().envoyer_morceau(job["video_session"], offset, body, total)
+            progress = await asyncio.to_thread(storage().upload_chunk, job["video_session"], offset, body, total)
         except StockageIndisponible as exc:
             raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc), headers=tus_headers) from exc
-        db.set_video_received(job_id, offset + len(body))
-        if file_id:
-            db.terminer_envoi_video(job_id, file_id)
+        next_offset = offset + len(body)
+        if not offset <= progress.offset <= next_offset:
+            raise HTTPException(status.HTTP_502_BAD_GATEWAY,
+                                "Le stockage n’a pas confirmé le morceau attendu.",
+                                headers=tus_headers)
+        if not db.record_mobile_receipt(job_id, job["video_session"], offset, progress.offset, progress.file_id):
+            raise HTTPException(status.HTTP_409_CONFLICT, "La position a changé. Vérifier la reprise.",
+                                headers=tus_headers)
+        if progress.offset != next_offset:
+            raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Le stockage n’a reçu qu’une partie du morceau.",
+                                headers={**tus_headers, "Upload-Offset": str(progress.offset)})
         return Response(status_code=status.HTTP_204_NO_CONTENT,
-                        headers={**tus_headers, "Upload-Offset": str(offset + len(body))})
+                        headers={**tus_headers, "Upload-Offset": str(next_offset)})
 
     @app.post(f"{base}/{{job_id}}/done")
     def recording_done(job_id: int, request: Request) -> dict:

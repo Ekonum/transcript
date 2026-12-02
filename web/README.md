@@ -252,14 +252,25 @@ propriétaire de l'application web.
 | `PATCH /api/mobile/recordings/{id}` | Un morceau à `Upload-Offset`, au plus 16 Mio, multiple de 256 Kio sauf le dernier ; `Upload-Checksum: sha256 …` vérifié (460 sinon) |
 | `POST /api/mobile/recordings/{id}/done` | 409 tant que tout n'est pas reçu ; sinon le lien `/?reunion=<id>` et le texte de la notification que le téléphone affiche tel quel. Le téléphone n'efface son fichier qu'après cette réponse |
 
+Si Drive ne confirme qu’une partie du morceau, Transcript répond 502 et indique
+le nombre exact d’octets reçus dans `Upload-Offset`. Après une erreur ou une
+coupure, le téléphone conserve sa copie et appelle `HEAD`. Tant qu’un envoi est
+ouvert, cette requête relit sa progression chez Drive. Elle peut aussi retrouver
+un fichier terminé dont la dernière réponse s’est perdue. Le téléphone reprend
+à l’octet indiqué puis demande le reçu avec `done`.
+[Protocole de reprise Google Drive](https://developers.google.com/workspace/drive/api/guides/manage-uploads#resume-upload).
+
 Le jeton est celui de la personne : `aud` = transcript, `azp` =
 `ekonum-device` (`EKOVIDEO_KEYCLOAK_DEVICE_PARTY`), admis sur ces routes
 seulement. La réunion arrive « Récupérée, à transcrire » ; « Retraiter » la
 lance depuis le navigateur. Format conseillé : AAC-LC mono 32 kHz 48 kbit/s
 en ADTS, 4 h au plus. Le manifeste déclare `/api/mobile` dans
 `exposes.public_paths` : le portail y pose l'exemption Cloudflare Access
-après approbation (page « Chemins publics »). En mode Access, ces routes
-n'existent pas et répondent 404.
+après approbation (page « Chemins publics »). Pour vérifier la disponibilité
+de la réception sans envoyer de fichier, appeler `OPTIONS /api/mobile/recordings`.
+Une réponse 204 avec `Tus-Version: 1.0.0` indique que le service est prêt à
+recevoir une demande authentifiée. En mode Access, le routeur mobile est
+désactivé et cette requête peut répondre 405 sans en-tête tus.
 
 ### Rodage sans intervention
 
