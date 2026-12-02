@@ -323,6 +323,41 @@ class StockageDepuisTestCase(unittest.TestCase):
                 with self.assertRaisesRegex(StockageIndisponible, "distinct"):
                     module.stockage_depuis(config)
 
+    def test_federated_tokens_are_presented_only_to_their_own_storage_service(self):
+        import jwt
+        from app.identite import STS_URL, cle_privee
+
+        with tempfile.TemporaryDirectory() as state:
+            config = self._config(gcs_bucket="test-bucket", gcp_cle=Path(state) / "fixture-signing-key.pem")
+            mix = module.stockage_depuis(config)
+            principals = []
+            def fake_google(request, timeout=None):
+                url = urllib.parse.urlsplit(request.full_url)
+                if request.full_url == STS_URL:
+                    token_exchange = urllib.parse.parse_qs(request.data.decode())
+                    audience = "//iam.googleapis.com/" + config.gcp_fournisseur
+                    claims = jwt.decode(token_exchange["subject_token"][0], cle_privee(config.gcp_cle).public_key(),
+                                        algorithms=["RS256"], audience=audience, issuer=config.public_url)
+                    self.assertEqual(claims["sub"], "transcript")
+                    self.assertEqual(token_exchange["audience"], [audience])
+                    return _Response(b'{"access_token":"federated-fixture"}')
+                if url.hostname == "iamcredentials.googleapis.com":
+                    self.assertEqual(request.get_header("Authorization"), "Bearer federated-fixture")
+                    account = urllib.parse.unquote(url.path).split("/serviceAccounts/")[1].split(":")[0]
+                    self.assertIn(account, (config.gcp_compte, config.gcs_service_account))
+                    archive = account == config.gcs_service_account
+                    self.assertEqual(json.loads(request.data)["scope"], [module.PORTEE_GCS if archive else module.PORTEE])
+                    principals.append(account)
+                    return _Response(json.dumps({"accessToken": "archive-fixture" if archive else "drive-fixture"}).encode())
+                expected = {"www.googleapis.com": "drive-fixture", "storage.googleapis.com": "archive-fixture"}
+                self.assertIn(url.hostname, expected)
+                self.assertEqual(request.get_header("Authorization"), "Bearer " + expected[url.hostname])
+                return _Response(b"x")
+            with mock.patch("urllib.request.urlopen", side_effect=fake_google):
+                self.assertEqual(b"".join(mix.lire("drive-fixture-file").flux), b"x")
+                self.assertEqual(b"".join(mix.lire("gsb:test-bucket:1:reunions/test").flux), b"x")
+            self.assertEqual(principals, [config.gcp_compte, config.gcs_service_account])
+
     def test_invalid_archive_configuration_keeps_drive_and_never_uses_it_for_cloud_ids(self):
         config = self._config(gcs_bucket="test-bucket", gcs_service_account="")
         with self.assertLogs("ekovideo.web", level="ERROR"):
