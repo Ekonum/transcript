@@ -22,7 +22,7 @@ from app import stockage as module
 from app.db import Database
 from app.migration_gcs import main, migrate, preview, restore
 from app.stockage import (
-    VERSIONED_GCS, DriveStockage, GcsStockage, Plage, StockageIndisponible, StockageMixte,
+    BUCKET_GCS, DriveStockage, GcsStockage, Plage, StockageIndisponible, StockageMixte,
 )
 
 
@@ -158,9 +158,9 @@ class GcsStockageTestCase(unittest.TestCase):
         session = self.gcs.ouvrir_envoi("transcript-7.mp4", 10, "video/mp4")
         self.assertIsNone(self.gcs.envoyer_morceau(session, 0, b"01234", 10))
         file_id = self.gcs.envoyer_morceau(session, 5, b"56789", 10)
-        self.assertTrue(file_id.startswith(VERSIONED_GCS + "1:reunions/"))
+        self.assertTrue(file_id.startswith(BUCKET_GCS + "ekonum-transcript:1:reunions/"))
         self.assertTrue(file_id.endswith("-transcript-7.mp4"))
-        self.assertEqual(self.bucket.objects[file_id.split(":", 2)[2]], b"0123456789")
+        self.assertEqual(self.bucket.objects[file_id.split(":", 3)[3]], b"0123456789")
 
     def test_two_uploads_of_the_same_name_do_not_overwrite(self):
         ids = []
@@ -179,12 +179,12 @@ class GcsStockageTestCase(unittest.TestCase):
         self.assertIn("/o/reunions%2Fa%20b.mp4", self.bucket.calls[-1][1])
         meta = self.gcs.metadonnees("gs:reunions/a b.mp4")
         self.assertEqual(meta["md5Checksum"], hashlib.md5(b"0123456789").hexdigest())
-        self.assertEqual(meta["id"], "gsv:1:reunions/a b.mp4")
+        self.assertEqual(meta["id"], "gsb:ekonum-transcript:1:reunions/a b.mp4")
 
     def test_reference_never_reads_a_newer_generation(self):
         session = self.gcs.ouvrir_envoi("v.mp4", 3)
         file_id = self.gcs.envoyer_morceau(session, 0, b"old", 3)
-        name = file_id.split(":", 2)[2]
+        name = file_id.split(":", 3)[3]
         self.bucket.generations[name] += 1
         self.bucket.objects[name] = b"new"
         with self.assertRaises(StockageIndisponible):
@@ -201,7 +201,7 @@ class GcsStockageTestCase(unittest.TestCase):
         self.assertEqual(mix.upload_chunk(session, 0, b"abcdefgh", 12), module.UploadProgress(3))
         self.assertEqual(mix.upload_progress(session, 12), module.UploadProgress(3))
         final = mix.upload_chunk(session, 3, b"defghijkl", 12)
-        self.assertTrue(final.file_id.startswith(VERSIONED_GCS))
+        self.assertTrue(final.file_id.startswith(BUCKET_GCS))
         self.assertEqual(mix.upload_progress(session, 12), final)
         self.assertEqual(b"".join(mix.lire(final.file_id).flux), b"abcdefghijkl")
 
@@ -213,6 +213,17 @@ class GcsStockageTestCase(unittest.TestCase):
             obj = self.gcs.copier_depuis(drive, "d1", "reunions/pilote/1/test", metadata=drive.metadonnees("d1"))
         self.assertEqual(b"".join(self.gcs.lire(obj["id"]).flux), original)
 
+    def test_scoped_pointer_cannot_be_read_in_another_bucket(self):
+        session = self.gcs.ouvrir_envoi("v.mp4", 3)
+        file_id = self.gcs.envoyer_morceau(session, 0, b"abc", 3)
+        other_transport = mock.Mock()
+        other = GcsStockage(lambda: "unused", "another-bucket", opener=other_transport)
+        with self.assertRaisesRegex(StockageIndisponible, "autre bucket"):
+            other.lire(file_id)
+        other_transport.assert_not_called()
+        old_id = "gsv:" + file_id.split(":", 2)[2]
+        self.assertEqual(b"".join(self.gcs.lire(old_id).flux), b"abc")
+
     def test_refuses_a_drive_id(self):
         with self.assertRaises(StockageIndisponible):
             self.gcs.lire("1AbCdEfDriveId")
@@ -222,7 +233,7 @@ class GcsStockageTestCase(unittest.TestCase):
         with mock.patch.object(module, "MORCEAU", 8):
             copy = self.gcs.copier_depuis(drive, "d1", "reunions/pilote/1/test", metadata=drive.metadonnees("d1"))
         self.assertEqual(int(copy["size"]), 23)
-        self.assertEqual(self.bucket.objects[copy["id"].split(":", 2)[2]], b"x" * 23)
+        self.assertEqual(self.bucket.objects[copy["id"].split(":", 3)[3]], b"x" * 23)
 
     def test_copy_mismatch_refuses_to_link_or_delete_the_object(self):
         drive = FakeDrive({"d1": b"abcdefgh"})
@@ -368,8 +379,8 @@ class MigrationTestCase(unittest.TestCase):
         self.assertEqual(migrate(self.db, self.mix, job_ids={first, second}, out=out), (2, 0))
         for job_id, content in ((first, b"first meeting"), (second, b"second meeting")):
             video = self.db.get_job(job_id)["video_file_id"]
-            self.assertTrue(video.startswith(VERSIONED_GCS))
-            self.assertEqual(self.bucket.objects[video.split(":", 2)[2]], content)
+            self.assertTrue(video.startswith(BUCKET_GCS))
+            self.assertEqual(self.bucket.objects[video.split(":", 3)[3]], content)
         self.assertEqual(self.db.videos_a_migrer(), [])
         self.assertEqual(self.drive.deleted, [])  # the pilot keeps both originals
         self.assertNotIn("meeting", out.getvalue())  # sizes and ids only
@@ -503,7 +514,7 @@ class MigrationTestCase(unittest.TestCase):
         self.assertEqual(len(self.bucket.objects), 1)
         with self.db.connect() as conn:
             attempt = conn.execute("SELECT object_name FROM storage_archive_attempts WHERE job_id = ?", (job_id,)).fetchone()
-        self.assertIn(attempt["object_name"], self.bucket.objects)
+        self.assertEqual(attempt["object_name"], "gs://ekonum-transcript/" + next(iter(self.bucket.objects)))
 
     def test_preview_reads_only_metadata_and_counts_verified_objects(self):
         self._job("d1", 13)
@@ -517,6 +528,31 @@ class MigrationTestCase(unittest.TestCase):
         with mock.patch.object(self.drive, "metadonnees", side_effect=StockageIndisponible("quota")):
             with self.assertRaisesRegex(StockageIndisponible, "quota"):
                 preview(self.db, self.drive)
+
+    def test_missing_drive_metadata_is_excluded_but_quota_interrupts_the_preview(self):
+        self._job("d1", 13)
+        folder = {"id": "shared-folder", "mimeType": "application/vnd.google-apps.folder",
+                  "driveId": "shared-drive", "trashed": False}
+        for status in [404, 410, 429]:
+            requested = []
+            def read_metadata(request, timeout=None):
+                uri = urllib.parse.urlsplit(request.full_url)
+                fields = urllib.parse.parse_qs(uri.query).get("fields", [""])[0].split(",")
+                self.assertEqual(request.method, "GET")
+                self.assertEqual(uri.hostname, "www.googleapis.com")
+                self.assertEqual(set(fields), {"id", "size", "mimeType", "md5Checksum", "parents", "driveId", "trashed"})
+                requested.append(uri.path.rsplit("/", 1)[-1])
+                if requested[-1] == "shared-folder":
+                    return _Response(json.dumps(folder).encode())
+                raise urllib.error.HTTPError(request.full_url, status, "fixture", {}, io.BytesIO())
+            drive = DriveStockage(lambda: "fixture", "shared-folder", opener=read_metadata)
+            with self.subTest(status=status):
+                if status == 429:
+                    with self.assertRaises(StockageIndisponible):
+                        preview(self.db, drive)
+                else:
+                    self.assertEqual(preview(self.db, drive), (1, 0, 0))
+                self.assertEqual(requested, ["shared-folder", "d1"])
 
     def test_inventory_connection_cannot_write_or_initialize_a_database(self):
         import sqlite3

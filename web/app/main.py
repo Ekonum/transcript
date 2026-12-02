@@ -431,13 +431,8 @@ def create_app(
                     and (config.video_dossier or config.gcs_bucket))
 
     def stockage_disponible() -> bool:
-        if stockage_factory is not None:
-            return True
-        try:
-            stockage()  # Configuration locale uniquement, aucun appel à Google.
-        except StockageIndisponible:
-            return False
-        return True
+        # Browser deposits always require the shared Drive during the archive pilot.
+        return stockage_factory is not None or (stockage_configure() and bool(config.video_dossier))
 
     def effacer(job_id: int) -> None:
         """Supprime une réunion pour de bon, vidéo comprise.

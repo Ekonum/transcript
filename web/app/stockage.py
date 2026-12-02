@@ -46,11 +46,12 @@ GCS_OBJETS_URL = "https://storage.googleapis.com/storage/v1/b/{bucket}/o"
 # Devant le nom d'un objet GCS dans ``jobs.video_file_id`` : un identifiant
 # Drive n'a jamais de deux-points.
 PREFIXE_GCS = "gs:"  # Existing name-only references.
-VERSIONED_GCS = "gsv:"
+VERSIONED_GCS = "gsv:"  # Early pilot references only recorded the generation.
+BUCKET_GCS = "gsb:"
 
 
 def is_gcs_reference(value: str) -> bool:
-    return value.startswith((PREFIXE_GCS, VERSIONED_GCS))
+    return value.startswith((PREFIXE_GCS, VERSIONED_GCS, BUCKET_GCS))
 
 # Drive exige des morceaux multiples de 256 Kio (sauf le dernier). 16 Mio
 # passe sous la limite de corps de Cloudflare et reste modeste pour un
@@ -264,7 +265,7 @@ class DriveStockage(_ClientGoogle):
     def _file_id(file_id: str) -> str:
         # Never route a Cloud Storage reference to Drive when its bucket is absent.
         if not re.fullmatch(r"[a-zA-Z0-9_-]+", file_id):
-            raise StockageIndisponible("Référence de fichier Drive invalide.")
+            raise ArchiveExcluded("Référence de fichier Drive invalide.")
         return file_id
 
     def lire(self, fichier_id: str, plage: str = "") -> Plage:
@@ -307,9 +308,10 @@ class DriveStockage(_ClientGoogle):
             raise
         if data.get("id") != file_id:
             raise StockageIndisponible("La réponse Drive porte sur un autre fichier.")
-        if (data.get("driveId") != drive_id or self._dossier not in (data.get("parents") or [])
+        parents = data.get("parents")
+        if (data.get("driveId") != drive_id or not isinstance(parents, list) or self._dossier not in parents
                 or data.get("trashed") is not False
-                or not str(data.get("mimeType") or "").startswith("video/")
+                or not re.fullmatch(r"video/[a-zA-Z0-9.+-]+", str(data.get("mimeType") or ""))
                 or str(data.get("size")) != str(expected_bytes)
                 or not re.fullmatch(r"[a-fA-F0-9]{32}", str(data.get("md5Checksum") or ""))):
             raise ArchiveExcluded("La vidéo ne correspond pas à une archive gérée vérifiable.")
@@ -370,7 +372,15 @@ class GcsStockage(_ClientGoogle):
         self._bucket = bucket
         self._prefixe = prefixe
 
+    def object_location(self, object_name: str) -> str:
+        return f"gs://{self._bucket}/{object_name}"
+
     def _object_url(self, file_id: str, **query: str) -> str:
+        if file_id.startswith(BUCKET_GCS):
+            bucket, _, version = file_id[len(BUCKET_GCS):].partition(":")
+            if bucket != self._bucket:
+                raise StockageIndisponible("Cette vidéo appartient à un autre bucket d’archives.")
+            file_id = VERSIONED_GCS + version
         if file_id.startswith(VERSIONED_GCS):
             generation, _, name = file_id[len(VERSIONED_GCS):].partition(":")
             if not name or not re.fullmatch(r"[1-9][0-9]*", generation):
@@ -417,7 +427,7 @@ class GcsStockage(_ClientGoogle):
         generation = str(metadata.get("generation") or "")
         if not nom or not re.fullmatch(r"[1-9][0-9]*", generation) or str(metadata.get("size")) != str(total):
             raise StockageIndisponible("Cloud Storage n'a pas confirmé la version et la taille de l'objet.")
-        return f"{VERSIONED_GCS}{generation}:{nom}"
+        return f"{BUCKET_GCS}{self._bucket}:{generation}:{nom}"
 
     def lire(self, fichier_id: str, plage: str = "") -> Plage:
         return self._plage(self._requete(
@@ -438,8 +448,8 @@ class GcsStockage(_ClientGoogle):
         name = objet.get("name")
         if not name or not re.fullmatch(r"[1-9][0-9]*", generation):
             raise StockageIndisponible("Métadonnées de génération Cloud Storage incomplètes.")
-        version = f"{VERSIONED_GCS}{generation}:{name}"
-        if fichier_id not in (version, PREFIXE_GCS + name):
+        version = f"{BUCKET_GCS}{self._bucket}:{generation}:{name}"
+        if fichier_id not in (version, f"{VERSIONED_GCS}{generation}:{name}", PREFIXE_GCS + name):
             raise StockageIndisponible("Cloud Storage a rendu une autre version de l’objet.")
         try:
             digest = base64.b64decode(objet.get("md5Hash") or "", validate=True)

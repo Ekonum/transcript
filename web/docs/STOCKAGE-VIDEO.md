@@ -78,7 +78,7 @@ La qualification par métadonnées ne permet pas de décider qu’une réunion e
 python -m web.app.migration_gcs --apply --job "$JOB_ID"
 ```
 
-Le serveur enregistre le nom d’objet prévu avant de copier. Il vérifie la taille et l’empreinte des octets reçus par Cloud Storage. Un nouvel essai peut réutiliser la même copie vérifiée après une réponse perdue. Seule la génération précise de l’objet est rattachée à la réunion. Une modification concurrente, une mise en corbeille ou un remplacement en cours conserve la référence choisie par l’utilisateur.
+Le serveur enregistre le bucket et le nom d’objet prévus avant de copier. Il vérifie la taille et l’empreinte des octets reçus par Cloud Storage. Un nouvel essai peut réutiliser la même copie vérifiée après une réponse perdue. La référence de la réunion désigne le bucket et la génération précise de l’objet. Une configuration pointant vers un autre bucket ne peut pas servir un fichier homonyme. Une modification concurrente, une mise en corbeille ou un remplacement en cours conserve la référence choisie par l’utilisateur.
 
 Vérifier sur chaque réunion la lecture par plage, le déplacement dans le lecteur et la fiche Odoo avec sa note. Les fichiers d’origine d’un Drive personnel ou tiers restent en dehors du lot.
 
