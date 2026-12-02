@@ -65,43 +65,31 @@ changement serveur : un envoi interrompu ne bloque pas le suivant, ce qu’un
 test vérifie désormais. Après livraison, la réunion 352 du 21/10 (« Voix.m4a »)
 se répare depuis le poste qui a gardé le fichier.
 
-## En préparation — lire le coffre par le portail (16/11)
+## Coffre et budget Gemini
 
-Transcript lit encore le coffre avec un jeton statique (`EKONUM_TOKEN`), créé à la main sur le
-tableau de bord du broker. Le chemin cible passe par le portail : l'application déclare ce qu'elle
-lit, un administrateur l'approuve, et le broker n'applique que ces accords.
-
-Fait : le manifeste déclare les deux fiches lues hors de `Applications/transcript`
-(`consumes.secrets`), et le serveur sait demander un jeton `client_credentials` dès que
-`EKONUM_CLIENT_SECRET` est posé, en gardant l'ancien jeton sinon. Rien ne change en production.
-
-Pour basculer :
-1. **Enrôler Transcript** (`auth.mode: portal-oidc`) : le portail l'exige pour l'accès au broker.
-   La PR #179 le déclare, avec la connexion par le portail dans le navigateur ; ordre
-   d'activation dans [KEYCLOAK-IDENTITY.md](KEYCLOAK-IDENTITY.md).
-2. **Approuver** l'accès au broker et les deux fiches, page Applications du portail.
-3. **Remettre le secret** : `deploy/identite-configurer.py --apply --deliver-app-secret transcript --stack <stack>`.
-4. Vérifier une transcription et une connexion Google, puis **retirer `EKONUM_TOKEN`** du stack
-   et révoquer l'ancienne identité sur le tableau de bord du broker.
-
-Le secret du client Google est propre à Transcript : à terme, il gagne `Applications/transcript`
-(`bin/ekonum-app-key`), et sa déclaration quitte le manifeste.
+Transcript utilise l’identité de service du Portail pour lire ses accès autorisés.
+Le coffre contient une clé Gemini dédiée à la transcription. La déclaration d’un budget
+de 30 EUR par mois permet à l’administrateur d’examiner la demande dans le Portail.
+Pour activer la remise de clé par accord budgété, suivre le contrôle décrit dans le
+[guide web](../README.md). La déclaration seule ne change pas la clé utilisée.
 
 ## Prochains sujets
 
-### Préparation en revue — identité Keycloak (29/10, portail 1888)
+### Connexion au Portail et premier envoi mobile
 
-Le rapprochement initial sur e-mail vérifié conserve le numéro local du compte,
-puis le couple issuer/sub Keycloak le désigne durablement. Les collisions sont
-refusées ; changement d'adresse, conservation des données et retour sur copie
-synthétique sont éprouvés. La file sauvegardée garde son espace, sans nouvel écran.
-Le mode reste désactivé par défaut ; transport navigateur, politique du client
-interactif et activation restent à valider avec le portail. Aucune identité
-ou donnée réelle modifiée. Voir [le périmètre et les preuves](KEYCLOAK-IDENTITY.md).
+Le 2 décembre, la connexion Keycloak en production a été vérifiée sur un compte
+historique. Le retour de connexion ouvre sa bibliothèque et retrouve ses réunions.
+Le réglage du moteur se trouve dans « Mon compte » pour l’administrateur désigné.
+
+Le point d’entrée mobile annonce le protocole de reprise et exige un jeton pour
+ouvrir un envoi. Le premier essai depuis un téléphone dépend de la publication
+du manifeste Android, de l’enrôlement du client `ekonum-device` et de son accès à
+Transcript. La recette se termine quand la réunion envoyée est visible et écoutable
+dans la bibliothèque du même compte. [Guide d’identité](KEYCLOAK-IDENTITY.md)
 
 | # | Sujet | État |
 |---|-------|------|
-| 1 | Accès Odoo relayé par le broker | en attente du portail |
+| 1 | Accès Odoo relayé par le broker | contrat disponible, intégration Transcript à réaliser |
 | 2 | Un modèle de transcription moins cher, ou européen | prochain sujet |
 | 2 bis | Garder en base les erreurs du navigateur | implémenté et testé |
 | 3 | Un serveur MCP | prêt (les jetons d'API existent) |
@@ -111,35 +99,26 @@ ou donnée réelle modifiée. Voir [le périmètre et les preuves](KEYCLOAK-IDEN
 
 ## Accès Odoo relayé par le broker
 
-**Pourquoi** : aujourd'hui, chacun colle sa clé Odoo personnelle dans
-transcript. Avec le relais, transcript ne voit plus jamais de clé : il
-obtient un jeton du portail (OIDC, PKCE), l'échange contre un accès
-`app-secret-broker`, et passe par le broker pour lire `res.users`
-(`/v1/odoo/me`), poster dans le chatter (`/notify`) et lire les pièces
-jointes (`/v1/odoo/attachments/<id>` — 413 au-delà de 100 Mo, comme #171).
+Transcript utilise encore la clé Odoo personnelle renseignée dans « Mon compte ».
+Le Portail accepte une délégation `consumes.odoo` qui précise les modèles lus,
+les écritures demandées et la notification personnelle. Le broker sait relire
+l’identité Odoo avec `/v1/odoo/me`, télécharger une pièce jointe autorisée
+jusqu’à 100 Mio et publier une note interne via JSON-2. L’opération
+`/v1/odoo/notify` envoie un message OdooBot à la personne connectée.
 
-**Où on en est** : les routes du broker sont livrées. Côté portail, la
-délégation, le consentement et le format définitif du manifeste
-(`consumes.odoo`) sont en revue (PR #34 à #36 du portail). On s'y met dès
-qu'ils sont fusionnés : le manifeste de transcript doit suivre leur format
-final, pas un brouillon.
+Côté Transcript, le retour de connexion crée une session locale et ne conserve
+pas le jeton personnel à échanger. La première étape consiste à définir les seules
+lectures requises pour la recherche du dossier, demander la délégation correspondante
+et vérifier une lecture consentie sous l’identité Odoo du compte. Prévoir ensuite
+l’expiration et la révocation pendant une transcription en arrière-plan avant de
+retirer les clés personnelles. [Contrat du relais](https://github.com/Ekonum/ekonum-portail/blob/main/docs/IDENTITE.md)
 
 ## Garder en base les erreurs du navigateur
 
-La table SQLite `client_errors` conserve les diagnostics après un redémarrage.
-Pour enquêter sur une réunion, filtrer sur `job_id` et lire `created_at`,
-`stage`, `message` et `browser`. Une erreur survenue avant la création
-de la réunion se rattache uniquement au compte. Le serveur réduit le
-message à une cause technique connue ou à « Erreur non identifiée ».
-Pour le navigateur, il garde la famille et la version majeure.
-
-La limite est de 200 diagnostics par compte. Une purge au démarrage puis
-quotidienne efface ceux qui ont atteint 30 jours. Supprimer définitivement
-une réunion efface aussi ses diagnostics rattachés.
-
-Si le navigateur refuse l’espace temporaire de compression, la file
-poursuit les archivages suivants. Un audio local entier peut être archivé
-tel quel. Pour un audio rogné, l’archivage s’interrompt avant l’envoi.
+Les erreurs d’archivage persistent après un redémarrage du serveur. Le diagnostic
+conserve des catégories d’erreur et de navigateur, avec une limite de 200 entrées par
+compte et une purge à 30 jours. Un navigateur qui refuse le stockage local peut
+poursuivre la file. [Correctif et tests](https://github.com/Ekonum/transcript/pull/201)
 
 ## Un modèle de transcription moins cher, ou européen
 
