@@ -725,8 +725,9 @@ def register_recovery_routes(
         )
         try:
             copy_video(drive, stockage, file_id, fichier, job_id)
-        except HTTPException:
-            db.supprimer_job(job_id)
+        except HTTPException as exc:
+            if exc.status_code != status.HTTP_409_CONFLICT:
+                db.supprimer_job(job_id)
             raise
         db.set_meeting_date(job_id, date or None)
         db.set_job_status(job_id, "recovered")
@@ -761,7 +762,7 @@ def register_recovery_routes(
 
         if job["video_file_id"]:
             video = "kept"
-            verifie = bool(taille) and int(job["video_bytes"] or 0) == taille
+            verifie = bool(taille) and not job["video_session"] and job["video_stored_bytes"] == taille
         else:
             try:
                 stockage = storage()
@@ -806,8 +807,17 @@ def register_recovery_routes(
                     drive.revoke_permission(file_id, droit)
                 except GoogleUnavailable as exc:
                     log.warning("droit temporaire non retiré sur %s : %s", file_id, exc)
-        db.ouvrir_envoi_video(job_id, "", taille)
-        db.terminer_envoi_video(job_id, str(copie["id"]))
+        attach_copy(stockage, job_id, str(copie["id"]), int(copie.get("size") or 0))
+
+    def attach_copy(stockage, job_id: int, file_id: str, size: int) -> None:
+        if db.attach_recovered_video(job_id, file_id, size):
+            return
+        # A concurrent upload won. Only discard the copy we just created.
+        try:
+            stockage.supprimer(file_id)
+        except StockageIndisponible:
+            log.warning("Copie de récupération non rattachée à nettoyer pour la réunion %s", job_id)
+        raise HTTPException(status.HTTP_409_CONFLICT, "Un autre enregistrement a rejoint cette réunion ou est en cours d’envoi.")
 
     def trash_original(drive: UserDrive, file_id: str) -> str:
         try:
@@ -901,8 +911,9 @@ def register_recovery_routes(
         )
         try:
             send_bytes(stockage, job_id, piece)
-        except HTTPException:
-            db.supprimer_job(job_id)
+        except HTTPException as exc:
+            if exc.status_code != status.HTTP_409_CONFLICT:
+                db.supprimer_job(job_id)
             raise
         db.set_meeting_date(job_id, date or None)
         db.set_job_status(job_id, "recovered")
@@ -978,8 +989,7 @@ def register_recovery_routes(
             raise HTTPException(status.HTTP_502_BAD_GATEWAY, f"Copie impossible : {exc}") from exc
         if not fichier_id:
             raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Copie impossible : l'envoi n'a pas abouti.")
-        db.ouvrir_envoi_video(job_id, "", len(octets))
-        db.terminer_envoi_video(job_id, fichier_id)
+        attach_copy(stockage, job_id, fichier_id, len(octets))
 
     # -- Transcriptions collées dans Odoo ------------------------------------
 
@@ -1211,7 +1221,7 @@ def register_recovery_routes(
         job = db.get_job(payload.job_id or 0)
         if not job or job["owner_id"] != owner_id or job["deleted_at"]:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "Réunion introuvable.")
-        if not job["video_file_id"] or job["video_session"] or int(job["video_bytes"] or 0) != fichier["size"]:
+        if not job["video_file_id"] or job["video_session"] or job["video_stored_bytes"] != fichier["size"]:
             raise HTTPException(status.HTTP_409_CONFLICT, "L'envoi de ce fichier n'est pas terminé.")
         if not db.recovered_checksums().get(fichier["checksum"]):
             db.record_recovered(

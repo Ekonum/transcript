@@ -360,6 +360,9 @@ class Database:
             ("meeting_date", "TEXT"),
             ("video_file_id", "TEXT"),
             ("video_bytes", "INTEGER"),
+            # video_bytes is also the promised size of an active upload.
+            # Keep the size of the still-readable file separately.
+            ("video_stored_bytes", "INTEGER"),
             ("video_session", "TEXT"),
             # Last committed storage receipt shared by phone and browser.
             ("video_received", "INTEGER"),
@@ -387,6 +390,14 @@ class Database:
                 "UPDATE jobs SET meeting_date = ? WHERE id = ?",
                 (meeting_date_utc(row["meeting_date"]), row["id"]),
             )
+
+        # A previous version already overwrote video_bytes for a replacement
+        # in progress. Only completed archives are safe to backfill locally.
+        conn.execute(
+            """UPDATE jobs SET video_stored_bytes = video_bytes
+               WHERE video_file_id IS NOT NULL AND video_session IS NULL
+                 AND video_bytes > 0 AND video_stored_bytes IS NULL"""
+        )
 
     def _ensure_column(self, conn, table: str, column: str, ddl: str) -> None:
         """Ajout de colonne idempotent — le pendant du helper de sync-hub.
@@ -856,9 +867,9 @@ class Database:
         """Références Drive actives dont le transfert est terminé."""
         with self.connect() as conn:
             rows = conn.execute(
-                "SELECT id, video_file_id, video_bytes FROM jobs "
+                "SELECT id, video_file_id, video_stored_bytes AS video_bytes FROM jobs "
                 "WHERE trim(video_file_id) != '' AND deleted_at IS NULL AND video_uploaded_at IS NOT NULL "
-                "AND video_bytes > 0 AND COALESCE(video_session, '') = '' "
+                "AND video_stored_bytes > 0 AND COALESCE(video_session, '') = '' "
                 "AND instr(video_file_id, ':') = 0 ORDER BY id"
             ).fetchall()
         return [dict(r) for r in rows]
@@ -867,7 +878,7 @@ class Database:
         with self.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             active = conn.execute(
-                "SELECT 1 FROM jobs WHERE id = ? AND video_file_id = ? AND video_bytes = ? "
+                "SELECT 1 FROM jobs WHERE id = ? AND video_file_id = ? AND video_stored_bytes = ? "
                 "AND deleted_at IS NULL AND COALESCE(video_session, '') = '' AND video_uploaded_at IS NOT NULL",
                 (job["id"], job["video_file_id"], job["video_bytes"]),
             ).fetchone()
@@ -894,7 +905,7 @@ class Database:
             changed = conn.execute(
                 "UPDATE jobs SET video_file_id = ? WHERE id = ? AND video_file_id = ? "
                 "AND COALESCE(video_session, '') = '' AND deleted_at IS NULL "
-                "AND video_uploaded_at IS NOT NULL AND video_bytes = ?",
+                "AND video_uploaded_at IS NOT NULL AND video_stored_bytes = ?",
                 (gcs_id, job_id, drive_id, taille),
             ).rowcount
             if changed:
@@ -920,7 +931,7 @@ class Database:
         with self.connect() as conn:
             changed = conn.execute(
                 "UPDATE jobs SET video_file_id = ? WHERE id = ? AND video_file_id = ? "
-                "AND video_bytes = ? AND deleted_at IS NULL AND COALESCE(video_session, '') = '' "
+                "AND video_stored_bytes = ? AND deleted_at IS NULL AND COALESCE(video_session, '') = '' "
                 "AND EXISTS (SELECT 1 FROM storage_migrations WHERE job_id = ? AND gcs_id = ? "
                 "AND drive_id = ? AND drive_deleted_at IS NULL)",
                 (migration["drive_id"], migration["job_id"], migration["gcs_id"], migration["size_bytes"],
@@ -933,19 +944,24 @@ class Database:
                 )
         return bool(changed)
 
-    def terminer_envoi_video(self, job_id: int, fichier_id: str) -> str | None:
-        """Rend l'identifiant de la vidéo remplacée, à effacer du stockage."""
+    def attach_recovered_video(self, job_id: int, file_id: str, size: int) -> bool:
+        """Publish a server-side copy only while the meeting still has no recording."""
         with self.connect() as conn:
-            ancienne = conn.execute(
-                "SELECT video_file_id FROM jobs WHERE id = ?", (job_id,)
-            ).fetchone()
-            conn.execute(
-                "UPDATE jobs SET video_file_id = ?, video_session = NULL, "
-                "video_uploaded_at = ? WHERE id = ?",
-                (fichier_id, datetime.now().isoformat(timespec="seconds"), job_id),
+            result = conn.execute(
+                "UPDATE jobs SET video_file_id = ?, video_stored_bytes = NULLIF(?, 0), "
+                "video_bytes = ?, video_session = NULL, video_received = NULL, video_upload_id = NULL, "
+                "video_uploaded_at = ? WHERE id = ? AND video_file_id IS NULL AND video_session IS NULL",
+                (file_id, size, size, datetime.now().isoformat(timespec="seconds"), job_id),
             )
-        precedente = ancienne["video_file_id"] if ancienne else None
-        return precedente if precedente and precedente != fichier_id else None
+            return result.rowcount == 1
+
+    def remember_stored_size(self, job_id: int, file_id: str, size: int) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                """UPDATE jobs SET video_stored_bytes = ?
+                   WHERE id = ? AND video_file_id = ? AND video_stored_bytes IS NULL""",
+                (size, job_id, file_id),
+            )
 
     def compter_lecture_video(self, job_id: int) -> None:
         """Chaque lecture est comptée : en stockage froid, c'est elle qui
@@ -1604,10 +1620,12 @@ class Database:
             result = conn.execute(
                 "UPDATE jobs SET video_received = ?, "
                 "video_file_id = COALESCE(?, video_file_id), "
+                "video_stored_bytes = COALESCE(?, video_stored_bytes), "
                 "video_uploaded_at = COALESCE(?, video_uploaded_at), "
                 "video_session = ? "
                 "WHERE id = ? AND video_session = ? AND COALESCE(video_received, 0) = ?",
-                (received, file_id, datetime.now().isoformat(timespec="seconds") if file_id else None,
+                (received, file_id, received if file_id else None,
+                 datetime.now().isoformat(timespec="seconds") if file_id else None,
                  None if file_id else session, job_id, session, previous),
             )
             return result.rowcount == 1
@@ -1631,7 +1649,7 @@ class Database:
         sous un autre chemin (l'app macOS, un envoi à la main)."""
         with self.connect() as conn:
             rows = conn.execute(
-                "SELECT id, owner_id, filename, duration_seconds, video_bytes, "
+                "SELECT id, owner_id, filename, duration_seconds, video_stored_bytes AS video_bytes, "
                 "COALESCE(meeting_date, created_at) AS quand FROM jobs"
             ).fetchall()
         return [dict(r) for r in rows]

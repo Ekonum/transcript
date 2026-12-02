@@ -405,8 +405,7 @@ class MigrationTestCase(unittest.TestCase):
     def _job(self, video_id: str, size: int) -> int:
         job_id = self.db.create_job(owner_id=self.owner, filename="Réunion.mp4", duration_seconds=60,
                                     model="", language="fr", context={}, chunks=[])
-        self.db.ouvrir_envoi_video(job_id, "", size)
-        self.db.terminer_envoi_video(job_id, video_id)
+        self.assertTrue(self.db.attach_recovered_video(job_id, video_id, size))
         return job_id
 
     def test_moves_each_drive_video_once_and_keeps_the_original(self):
@@ -427,7 +426,8 @@ class MigrationTestCase(unittest.TestCase):
 
         def copy_while_replaced(*args, **kwargs):
             result = real_copy(*args, **kwargs)
-            self.db.terminer_envoi_video(job_id, "gs:reunions/replaced.mp4")
+            self.db.ouvrir_envoi_video(job_id, "replacement", 4)
+            self.assertTrue(self.db.record_upload_receipt(job_id, "replacement", 0, 4, "gs:reunions/replaced.mp4"))
             return result
 
         with mock.patch.object(self.mix.gcs, "copier_depuis", copy_while_replaced):

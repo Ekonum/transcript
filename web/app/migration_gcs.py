@@ -97,7 +97,7 @@ def restore(db: Database, drive: DriveStockage, *, job_ids: set[int], out=sys.st
             continue
         file_id = str(job["video_file_id"] or "")
         migration = db.video_migration(job_id, file_id)
-        if not migration or migration["drive_deleted_at"] or migration["size_bytes"] != job["video_bytes"]:
+        if not migration or migration["drive_deleted_at"] or migration["size_bytes"] != job["video_stored_bytes"]:
             failed += 1
             continue
         try:

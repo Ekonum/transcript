@@ -87,6 +87,27 @@ class Plage:
     entetes: dict[str, str]
     flux: Iterator[bytes]
 
+    @property
+    def file_size(self) -> int | None:
+        """Recover the full object size from a normal media read, without an extra request."""
+        headers = {key.lower(): value.strip() for key, value in self.entetes.items()}
+        length = headers.get("content-length")
+        if self.statut == 200 and "content-range" not in headers:
+            if not length or not re.fullmatch(r"[0-9]{1,19}", length):
+                return None
+            size = int(length)
+        elif self.statut == 206:
+            match = re.fullmatch(r"bytes ([0-9]{1,19})-([0-9]{1,19})/([0-9]{1,19})",
+                                 headers.get("content-range", ""), re.IGNORECASE)
+            if not match:
+                return None
+            start, end, size = map(int, match.groups())
+            if not start <= end < size or (length is not None and length != str(end - start + 1)):
+                return None
+        else:
+            return None
+        return size if 0 < size < 2**63 else None
+
 
 class _ClientGoogle:
     """La plomberie HTTP commune à Drive et à Cloud Storage."""
