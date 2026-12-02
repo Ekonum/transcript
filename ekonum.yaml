@@ -32,6 +32,10 @@ auth:
     redirect_uris: [https://transcript.ekonum.fr/oidc/callback]
 
 consumes:
+  ai:
+    - provider: gemini
+      justification: Transcrire les enregistrements de réunions traités par Transcript.
+      monthly_budget: { amount: 30, currency: EUR }
   odoo:                           # clé API personnelle de chacun (web/app/odoo.py, chatter.py)
     - crm.lead
     - sale.order
@@ -46,11 +50,8 @@ consumes:
     - ir.model
   ekonum_apps:
     - ekonum-ui                   # CSS et polices, versionnés dans web/client/vendor à la version ci-dessous
-    - secret-broker               # clé Gemini et secret du client Google (web/app/secrets.py)
+    - secret-broker               # clé Gemini dédiée (Applications/transcript), clé OpenAI, secret du client Google (web/app/secrets.py)
   secrets:                        # fiches lues au broker hors de Applications/transcript
-    - item: transcript - API Google Gemini
-      field: Clé API
-      justification: Transcrire les réunions, sonder un extrait et enquêter sur le dossier Odoo ; clé partagée de l'équipe.
     - item: Ekonum - OpenAI Platform Transcript key
       field: Clé API
       justification: Transcription avec diarisation, seconde écoute et recherche contextuelle si activées.
@@ -78,3 +79,9 @@ state:
 health:
   live: /healthz
   ready: /readyz                  # 503 si la base ou le broker ne répond pas
+
+# Routes protégées par l'application elle-même, hors de Cloudflare Access :
+# le téléphone y présente un jeton Keycloak du client ekonum-device
+# (web/app/mobile.py). Le portail pose l'exemption après approbation.
+exposes:
+  public_paths: [/api/mobile]

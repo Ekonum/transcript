@@ -116,10 +116,9 @@ export async function archiver({ fichier, trim = null, cible, audio = false }) {
   const cle = cible.cle;
   // `audio` voyage avec la tâche : l'écran dit « enregistrement », pas « vidéo ».
   publier(cle, { etape: 'compression', progression: 0, erreur: '', audio });
-  const racine = await navigator.storage.getDirectory();
+  let racine;
   const nom = `archive-${Date.now()}.mp4`;
   try {
-    const poignee = await racine.getFileHandle(nom, { create: true });
     let compresse = null;
     let secours = false;
     try {
@@ -129,13 +128,16 @@ export async function archiver({ fichier, trim = null, cible, audio = false }) {
         compresse = fichier;
         publier(cle, { progression: 1 });
       } else {
+        racine = await navigator.storage.getDirectory();
+        const poignee = await racine.getFileHandle(nom, { create: true });
         await compresserVers(fichier, trim, poignee, (p) => publier(cle, { progression: p }));
+        compresse = await poignee.getFile();
       }
     } catch (erreur) {
       // Un enregistrement audio entier a toujours une version à garder :
       // la sienne. Mieux vaut l'archiver tel quel que ne rien archiver.
       if (!audio || fichier.remote || trim) throw erreur;
-      signaler(cible, fichier, 'compression', erreur);
+      signaler(cible, 'compression', erreur);
       publier(cle, { progression: 1 });
       compresse = fichier;
       secours = true;
@@ -148,7 +150,6 @@ export async function archiver({ fichier, trim = null, cible, audio = false }) {
     // L'état suit désormais la réunion, pour que sa fiche l'affiche.
     taches.delete(cle);
     publier(cible.jobId, { etape: 'envoi', progression: 0, erreur: '', audio });
-    compresse ??= await poignee.getFile();
     // Retraiter une réunion récupérée : sa vidéo stockée n'est remplacée
     // que si la nouvelle est vraiment plus légère.
     if (fichier.remote && compresse.size >= fichier.size) {
@@ -172,18 +173,18 @@ export async function archiver({ fichier, trim = null, cible, audio = false }) {
     });
   } catch (erreur) {
     publier(cible.jobId ?? cle, { etape: 'erreur', erreur: erreur.message, audio });
-    signaler(cible, fichier, 'archivage', erreur);
+    signaler(cible, 'archivage', erreur);
   } finally {
-    await racine.removeEntry(nom).catch(() => {});
+    await racine?.removeEntry(nom).catch(() => {});
   }
 }
 
 /** L'erreur part aussi au serveur, comme celles de la transcription :
  *  sans elle, un « Encoding error » n'est connu que de qui l'a vu. */
-function signaler(cible, fichier, etape, erreur) {
+function signaler(cible, etape, erreur) {
   api.reportClientError({
-    job_id: cible.jobId ?? null, stage: etape, file_name: fichier.name || '',
-    message: erreur?.message || String(erreur),
+    job_id: cible.jobId ?? null, stage: etape,
+    message: String(erreur).slice(0, 4000),
   }).catch(() => {});
 }
 

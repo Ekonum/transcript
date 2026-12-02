@@ -22,10 +22,14 @@ import secrets
 import html
 import logging
 import os
+import sqlite3
 import time
 import unicodedata
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from functools import cache
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Request, status
@@ -61,18 +65,20 @@ from .oidc import OidcLogin, pkce_pair, safe_next
 from .mobile import register_mobile_routes
 from .user_identity import IdentityConflict
 from .chatter import ChatterError, composer
+from .client_diagnostics import browser_family, error_summary
 from .coffre import Coffre, CoffreIndisponible
 from . import dashboard
 from .db import Database
 from .fx import EuroRate
 from .odoo import OdooGateway, OdooUnavailable
-from .secrets import BrokerAuth, GeminiKey, SecretError
+from .secrets import BrokerAuth, GeminiGrantKey, GeminiKey, SecretError
 from .recovery import register_recovery_routes
 from .stockage import (
     MORCEAU, ArchiveRetentionPending, StockageIndisponible, stockage_depuis,
 )
 from .enqueteur import MODELE_ENQUETE, Conclusion, enqueter, enqueter_confirme
 from .sonde import FENETRE_SECONDES, identifier
+from .openai_context import SolContextConnection
 from .openai_text import CONTEXT_AUDIO_MODEL, DIARIZE_MODEL, REVIEW_MODEL, TEXT_MODEL, OpenAITextClient, text_cost
 from .openai_review import IncompleteReview, review_window
 from .settings import Settings
@@ -237,9 +243,8 @@ class Reenrichissement(BaseModel):
 
 
 class ClientError(BaseModel):
-    job_id: int | None = None
+    job_id: int | None = Field(default=None, ge=1, le=2**63 - 1)
     stage: str = Field(default="", max_length=40)
-    file_name: str = Field(default="", max_length=500)
     message: str = Field(default="", max_length=4000)
 
 
@@ -334,19 +339,15 @@ def create_app(
     config = settings or Settings.from_env()
     db = database or Database(config.db_path)
     # One broker identity for every vault read: Gemini key, Google client.
-    broker_auth = BrokerAuth(
-        static_token=config.broker_token,
-        client_id=config.broker_client_id,
-        client_secret=config.broker_client_secret,
-        token_url=config.broker_token_url,
-    )
-    keys = gemini_key or GeminiKey(
-        url=config.broker_url,
-        auth=broker_auth,
-        item=config.broker_item,
-        field=config.broker_field,
-        static_key=config.dev_api_key,
-    )
+    broker_auth = BrokerAuth.from_settings(config)
+    if config.gemini_key_source == "portal":
+        keys = gemini_key or GeminiGrantKey(url=config.broker_url, auth=broker_auth)
+    elif config.gemini_key_source == "vault":
+        keys = gemini_key or GeminiKey(url=config.broker_url, auth=broker_auth,
+                                      item=config.broker_item, field=config.broker_field,
+                                      static_key=config.dev_api_key if config.dev_mode else "")
+    else:
+        raise RuntimeError("EKOVIDEO_GEMINI_KEY_SOURCE doit valoir vault ou portal.")
     openai_keys = openai_key or GeminiKey(
         url=config.broker_url, auth=broker_auth, item=config.openai_item,
         field="Clé API", static_key=config.dev_openai_key,
@@ -484,7 +485,25 @@ def create_app(
     # embarque `dist`. En développement on lance plutôt `npm run dev`,
     # qui sert le client et relaie /api ici.
     static_dir = Path(__file__).resolve().parent.parent / "client" / "dist"
-    app = FastAPI(title="EkoVideo", version="1.0")
+
+    async def expire_client_errors() -> None:
+        while True:
+            try:
+                await asyncio.to_thread(db.purge_client_errors)
+            except sqlite3.Error:
+                log.exception("Impossible de purger les diagnostics du navigateur.")
+            await asyncio.sleep(24 * 3600)
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        async with asyncio.TaskGroup() as group:
+            expiry = group.create_task(expire_client_errors())
+            try:
+                yield
+            finally:
+                expiry.cancel()
+
+    app = FastAPI(title="EkoVideo", version="1.0", lifespan=lifespan)
     app.state.settings = config
     app.state.db = db
     app.state.keys = keys
@@ -953,15 +972,14 @@ def create_app(
     def client_error(
         report: ClientError, request: Request, owner_id: int = Depends(current_user)
     ) -> Response:
-        """Ce que le navigateur a vu échouer, dans les journaux du serveur.
-
-        Une erreur d'encodage ou d'envoi n'arrive jamais jusqu'ici d'elle-
-        même : sans ce relais, on ne sait d'un « network error » que ce
-        qu'en dit la personne qui l'a eu."""
+        """Retient les diagnostics techniques sur les échecs locaux."""
+        stage = report.stage if report.stage in {"archivage", "compression", "encodage", "envoi"} else "inconnue"
+        message = error_summary(report.message)
+        browser = browser_family(request.headers.get("user-agent", ""))
+        job_id = db.record_client_error(owner_id, report.job_id, stage, message, browser)
         log.warning(
-            "erreur navigateur : utilisateur=%s job=%s étape=%s fichier=%s message=%s agent=%s",
-            owner_id, report.job_id, report.stage, report.file_name[:120],
-            report.message[:500], request.headers.get("user-agent", "")[:160],
+            "erreur navigateur : utilisateur=%s job=%s étape=%s message=%s navigateur=%s",
+            owner_id, job_id, stage, message, browser,
         )
         return Response(status_code=status.HTTP_204_NO_CONTENT)
 
@@ -1933,6 +1951,18 @@ def create_app(
         return {"message_id": message_id, "model": payload.model,
                 "record_id": payload.record_id}
 
+    def _context_sol(api_key, step, run_sol, run_terra):
+        sol = SolContextConnection(api_key)
+        try:
+            with sol:
+                return run_sol(sol), 0.0
+        except CloudTranscriptionError:
+            log.warning("Contexte OpenAI : reprise avec Terra pour %s.", step)
+        if sol.usage.input_tokens or sol.usage.output_tokens:
+            db.add_api_usage(job_id=None, provider="openai", step=f"{step}_repli",
+                             **sol.usage.to_dict())
+        return run_terra(), sol.usage.cost_usd
+
     @app.post("/api/probe")
     async def sonder(
         request: Request, moment: str = "", owner_id: int = Depends(current_user)
@@ -1953,22 +1983,45 @@ def create_app(
                 "Fenêtre trop lourde pour une sonde : cinq minutes suffisent.",
             )
 
-        chemin = config.chunk_dir / f"sonde{owner_id}_{int(time.time()*1000)}{CHUNK_SUFFIX}"
         _, openai_context = engine_selection()
         context_keys = openai_keys if openai_context else keys
         context_provider = "openai" if openai_context else "gemini"
         investigation_model = TEXT_MODEL if openai_context else MODELE_ENQUETE
-        chemin.write_bytes(corps)
+        instant = _instant(moment) if openai_context else None
+        agenda_hint = None
         try:
-            indices = await asyncio.to_thread(
-                identifier, str(chemin), api_key=context_keys.get(),
-                **({"model_id": TEXT_MODEL} if openai_context else {})
-            )
+            with TemporaryDirectory(prefix="sonde-", dir=config.chunk_dir) as folder:
+                chemin = Path(folder) / f"audio{CHUNK_SUFFIX}"
+                chemin.write_bytes(corps)
+
+                def listen():
+                    api_key = context_keys.get()
+                    retry_cost = 0.0
+
+                    def analyze(instructions, data, schema):
+                        nonlocal retry_cost
+                        result, retry_cost = _context_sol(
+                            api_key, "sonde_identification",
+                            lambda sol: sol.structured(instructions, data, schema),
+                            lambda: OpenAITextClient(api_key).structured(instructions, data, schema),
+                        )
+                        return result
+
+                    options = {"model_id": TEXT_MODEL} if openai_context else {}
+                    if openai_context and config.openai_context_sol_fast:
+                        options["structured"] = analyze
+                    return identifier(str(chemin), api_key=api_key, **options), retry_cost
+
+                if instant is None:
+                    indices, listen_retry_cost = await asyncio.to_thread(listen)
+                else:
+                    (indices, listen_retry_cost), agenda_hint = await asyncio.gather(
+                        asyncio.to_thread(listen),
+                        asyncio.to_thread(_agenda_enquete, owner_id, instant),
+                    )
         except (CloudTranscriptionError, SecretError) as exc:
             log.warning("sonde en échec : %s", exc)
             raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc)) from exc
-        finally:
-            _discard(chemin)
 
         db.add_api_usage(
             job_id=None,
@@ -1983,7 +2036,9 @@ def create_app(
         # L'enquête coûte du jugement, pas de l'audio : on la mène dans
         # un fil pour ne pas bloquer la boucle d'événements pendant ses
         # allers-retours avec Odoo.
-        enquete = await asyncio.to_thread(_enqueter, owner_id, indices, moment, openai_context=openai_context)
+        enquete = await asyncio.to_thread(
+            _enqueter, owner_id, indices, moment, openai_context=openai_context, agenda_hint=agenda_hint,
+        )
         db.add_api_usage(
             job_id=None,
             provider=context_provider,
@@ -1994,12 +2049,19 @@ def create_app(
             cost_usd=enquete.usage.cost_usd,
         )
 
+        if enquete.dossier:
+            candidates = [enquete.dossier, *enquete.autres]
+        else:
+            candidates = await asyncio.to_thread(
+                _candidats, owner_id, indices.groupes_de_recherche(config.sonde_ignore),
+            )
         return {
             "clues": indices.to_dict(),
             # Guider la recherche n'a de sens qu'avec une clé Odoo : sans
             # elle, l'interface ne le propose pas.
             "odoo": odoo_configure(owner_id),
-            "cost_usd": round(indices.usage.cost_usd + enquete.usage.cost_usd, 6),
+            "cost_usd": round(indices.usage.cost_usd + listen_retry_cost
+                              + enquete.usage.cost_usd + enquete.retry_cost_usd, 6),
             "investigation": {
                 **enquete.to_dict(),
                 # L'interface n'a pas à connaître le seuil : elle a
@@ -2013,11 +2075,7 @@ def create_app(
             # renonce, pour que la personne ait quand même une liste.
             # Le retenu d'abord, ses alternatives ensuite : se corriger
             # doit coûter un clic, pas une nouvelle enquête.
-            "candidates": (
-                [enquete.dossier, *enquete.autres] if enquete.dossier else _candidats(
-                    owner_id, indices.groupes_de_recherche(config.sonde_ignore)
-                )
-            ),
+            "candidates": candidates,
         }
 
     @app.post("/api/odoo/investigate")
@@ -2071,7 +2129,7 @@ def create_app(
             ),
             "candidates": propositions,
             "trace": enquete.journal,
-            "cost_usd": round(enquete.usage.cost_usd, 6),
+            "cost_usd": round(enquete.usage.cost_usd + enquete.retry_cost_usd, 6),
         }
 
     def odoo_configure(owner_id: int) -> bool:
@@ -2079,6 +2137,17 @@ def create_app(
             return bool(odoo_pour(owner_id).configured)
         except CoffreIndisponible:
             return False
+
+    def _agenda_enquete(owner_id: int, instant: datetime) -> dict | None:
+        hint: dict[str, Any] = {"heure_enregistrement_utc": instant.astimezone(timezone.utc).isoformat()}
+        try:
+            passerelle = odoo_pour(owner_id)
+            if not passerelle.configured:
+                return None
+            hint["reunions"] = passerelle.meetings(near=instant, window_hours=3.0)
+        except (CoffreIndisponible, OdooUnavailable):
+            hint["indisponible"] = True
+        return hint
 
     def _enqueter(
         owner_id: int,
@@ -2088,6 +2157,7 @@ def create_app(
         openai_context: bool,
         echanges: list[dict] | None = None,
         ecartes: list[dict] | None = None,
+        agenda_hint: dict | None = None,
     ) -> Conclusion:
         """Mène l'enquête avec la clé Odoo de la personne, ou renonce.
 
@@ -2102,22 +2172,28 @@ def create_app(
             return Conclusion(raison="Aucune clé API Odoo personnelle.")
         guidee = bool(echanges)
         try:
-            return (enqueter if guidee else enqueter_confirme)(
-                indices if isinstance(indices, dict) else indices.to_dict(),
-                chercher=lambda terme, modeles: passerelle.search_records(
-                    terme, modeles=modeles
-                ),
-                lire=passerelle.resume_dossier,
-                # L'agenda du moment de l'enregistrement : une réunion
-                # inscrite à cette heure-là pointe souvent déjà le
-                # dossier, et c'est le signal le plus fiable.
-                agenda=lambda: passerelle.meetings(
-                    near=_instant(moment), window_hours=3.0
-                ),
-                api_key=(openai_keys if openai_context else keys).get(),
-                **({"model_id": TEXT_MODEL} if openai_context else {}),
-                **({"echanges": echanges, "ecartes": ecartes} if guidee else {}),
-            )
+            run = enqueter if guidee else enqueter_confirme
+            api_key = (openai_keys if openai_context else keys).get()
+            options = {
+                "chercher": lambda terme, modeles: passerelle.search_records(terme, modeles=modeles),
+                "lire": cache(passerelle.resume_dossier),
+                "agenda": lambda: passerelle.meetings(near=_instant(moment), window_hours=3.0),
+                "api_key": api_key,
+            }
+            if openai_context:
+                options.update(model_id=TEXT_MODEL, agenda_hint=agenda_hint)
+            if guidee:
+                options.update(echanges=echanges, ecartes=ecartes)
+            donnees = indices if isinstance(indices, dict) else indices.to_dict()
+            if openai_context and config.openai_context_sol_fast:
+                conclusion, retry_cost = _context_sol(
+                    api_key, "sonde_enquete_guidee" if guidee else "sonde_enquete",
+                    lambda sol: run(donnees, investigation_factory=sol.investigator, **options),
+                    lambda: run(donnees, **options),
+                )
+                conclusion.retry_cost_usd = retry_cost
+                return conclusion
+            return run(donnees, **options)
         except (CloudTranscriptionError, SecretError) as exc:
             log.warning("enquête impossible : %s", exc)
             return Conclusion(raison=f"Enquête impossible : {exc}")
@@ -2213,7 +2289,7 @@ def create_app(
             verifier=device_verifier or KeycloakVerifier(
                 config.keycloak_issuer, config.keycloak_audience,
                 config.keycloak_device_party, config.keycloak_jwks_url,
-                jwk_client=keycloak._client()),
+                jwk_client=keycloak._client(), required_app_scope=f"app-{config.keycloak_audience}"),
         )
 
     register_recovery_routes(

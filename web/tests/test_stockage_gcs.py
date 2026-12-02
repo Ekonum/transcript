@@ -48,6 +48,7 @@ class FakeBucket:
         self.sessions: dict[str, dict] = {}
         self.calls: list[tuple[str, str]] = []
         self.corrupt = False
+        self.partial_next = None
 
     def __call__(self, request, timeout=None):
         method, url = request.get_method(), request.full_url
@@ -67,11 +68,15 @@ class FakeBucket:
         if method == "PUT":
             assert "authorization" not in headers  # the session carries it
             session = self.sessions[query["upload_id"]]
-            first = int(headers["content-range"].split(" ")[1].split("-")[0])
-            assert first == len(session["data"]), "piece out of order"
-            session["data"].extend(request.data)
+            if not headers["content-range"].startswith("bytes */"):
+                first = int(headers["content-range"].split(" ")[1].split("-")[0])
+                assert first == len(session["data"]), "piece out of order"
+                session["data"].extend(request.data[:self.partial_next])
+                self.partial_next = None
             if len(session["data"]) < session["total"]:
-                raise urllib.error.HTTPError(url, 308, "Resume", {}, io.BytesIO(b""))
+                received = len(session["data"])
+                ranges = {"Range": f"bytes=0-{received - 1}"} if received else {}
+                raise urllib.error.HTTPError(url, 308, "Resume", ranges, io.BytesIO())
             data = bytes(session["data"])
             self.objects[session["name"]] = data[:-1] + b"?" if self.corrupt else data
             self.generations[session["name"]] = int(query["upload_id"])
@@ -187,6 +192,26 @@ class GcsStockageTestCase(unittest.TestCase):
         _, read_url = self.bucket.calls[-1]
         args = urllib.parse.parse_qs(urllib.parse.urlsplit(read_url).query)
         self.assertEqual(args, {"generation": ["1"], "alt": ["media"]})
+
+    def test_mixed_session_probe_recovers_exact_offset_and_versioned_receipt(self):
+        mix = StockageMixte(self.gcs, FakeDrive({}))
+        session = self.gcs.ouvrir_envoi("test.mp4", 12)
+        self.assertEqual(mix.upload_progress(session, 12), module.UploadProgress(0))
+        self.bucket.partial_next = 3
+        self.assertEqual(mix.upload_chunk(session, 0, b"abcdefgh", 12), module.UploadProgress(3))
+        self.assertEqual(mix.upload_progress(session, 12), module.UploadProgress(3))
+        final = mix.upload_chunk(session, 3, b"defghijkl", 12)
+        self.assertTrue(final.file_id.startswith(VERSIONED_GCS))
+        self.assertEqual(mix.upload_progress(session, 12), final)
+        self.assertEqual(b"".join(mix.lire(final.file_id).flux), b"abcdefghijkl")
+
+    def test_streaming_migration_keeps_a_partial_chunk_tail(self):
+        original = b"abcdefghijklmnopqrstuvwxyz"
+        drive = FakeDrive({"d1": original})
+        self.bucket.partial_next = 3
+        with mock.patch.object(module, "MORCEAU", 8):
+            obj = self.gcs.copier_depuis(drive, "d1", "reunions/pilote/1/test", metadata=drive.metadonnees("d1"))
+        self.assertEqual(b"".join(self.gcs.lire(obj["id"]).flux), original)
 
     def test_refuses_a_drive_id(self):
         with self.assertRaises(StockageIndisponible):

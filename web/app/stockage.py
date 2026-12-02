@@ -31,6 +31,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
+from http.client import HTTPException
 from typing import Any, Callable, Iterator
 
 log = logging.getLogger("ekovideo.web")
@@ -67,6 +68,14 @@ class ArchiveRetentionPending(StockageIndisponible):
 
 class ArchiveExcluded(StockageIndisponible):
     """Drive metadata does not qualify this reference for the archive pilot."""
+
+
+@dataclass(frozen=True, slots=True)
+class UploadProgress:
+    """Total bytes accepted by storage; the final receipt also identifies the file."""
+
+    offset: int
+    file_id: str | None = None
 
 
 @dataclass(slots=True)
@@ -145,22 +154,41 @@ class _ClientGoogle:
         entetes["Accept-Ranges"] = "bytes"
         return Plage(statut=getattr(reponse, "status", 200), entetes=entetes, flux=self._flux(reponse))
 
-    def _relayer(self, session: str, debut: int, octets: bytes, total: int) -> dict[str, Any] | None:
-        """Un morceau vers une session reprenable — le protocole est le
-        même chez Drive et chez GCS. Rend la ressource créée au dernier
-        morceau, ``None`` tant qu'il en manque."""
-        fin = debut + len(octets) - 1
-        reponse = self._requete(
-            "PUT",
-            session,
-            corps=octets,
-            entetes={"Content-Range": f"bytes {debut}-{fin}/{int(total)}"},
-            auth=False,  # la session porte déjà l'autorisation
-        )
-        with reponse:
-            if getattr(reponse, "code", getattr(reponse, "status", 200)) == 308:
-                return None
-            return json.loads(reponse.read().decode("utf-8") or "{}")
+    def upload_chunk(self, session: str, start: int, data: bytes, total: int) -> UploadProgress:
+        end = start + len(data) - 1
+        return self._upload_receipt(session, data, f"bytes {start}-{end}/{total}", total)
+
+    def upload_progress(self, session: str, total: int) -> UploadProgress:
+        """Check storage after an interrupted request, including a lost final response."""
+        return self._upload_receipt(session, b"", f"bytes */{total}", total)
+
+    def _upload_receipt(self, session: str, data: bytes, content_range: str, total: int) -> UploadProgress:
+        try:
+            with self._requete("PUT", session, corps=data, entetes={"Content-Range": content_range},
+                               auth=False) as response:
+                status = response.status
+                if status == 308:
+                    accepted = response.headers.get("Range")
+                    if accepted is None:
+                        return UploadProgress(0)
+                    match = re.fullmatch(r"bytes=0-([0-9]{1,19})", accepted.strip(), re.IGNORECASE)
+                    if not match or int(match[1]) + 1 >= total:
+                        raise StockageIndisponible(f"Plage d’envoi {self.NOM} incohérente.")
+                    return UploadProgress(int(match[1]) + 1)
+                if status not in (200, 201):
+                    raise StockageIndisponible(f"Réponse d’envoi {self.NOM} inattendue ({status}).")
+                metadata = json.load(response)
+            if not isinstance(metadata, dict):
+                raise StockageIndisponible(f"Accusé de réception {self.NOM} illisible.")
+            return UploadProgress(total, self._completed_file_id(metadata, total, probe=not data))
+        except (OSError, HTTPException, ValueError) as exc:
+            raise StockageIndisponible(f"Accusé de réception {self.NOM} illisible.") from exc
+
+    def _completed_file_id(self, metadata: dict, total: int, *, probe: bool) -> str:
+        raise NotImplementedError
+
+    def envoyer_morceau(self, session: str, debut: int, octets: bytes, total: int) -> str | None:
+        return self.upload_chunk(session, debut, octets, total).file_id
 
 
 class DriveStockage(_ClientGoogle):
@@ -202,7 +230,7 @@ class DriveStockage(_ClientGoogle):
         metadonnees = json.dumps({"name": nom, "parents": [self._dossier]}).encode()
         reponse = self._requete(
             "POST",
-            f"{ENVOI_URL}?uploadType=resumable&supportsAllDrives=true",
+            f"{ENVOI_URL}?uploadType=resumable&supportsAllDrives=true&fields=id,size",
             corps=metadonnees,
             type_="application/json; charset=UTF-8",
             entetes={
@@ -216,13 +244,21 @@ class DriveStockage(_ClientGoogle):
             raise StockageIndisponible("Drive n'a pas ouvert de session d'envoi.")
         return session
 
-    def envoyer_morceau(
-        self, session: str, debut: int, octets: bytes, total: int
-    ) -> str | None:
-        """Relaie un morceau. Rend l'identifiant du fichier une fois le
-        dernier morceau reçu, ``None`` tant qu'il en manque."""
-        fichier = self._relayer(session, debut, octets, total)
-        return (str(fichier.get("id") or "") or None) if fichier is not None else None
+    def _completed_file_id(self, metadata: dict, total: int, *, probe: bool) -> str:
+        if not isinstance(metadata.get("id"), str) or not metadata["id"]:
+            raise StockageIndisponible("Drive n’a pas confirmé le fichier enregistré.")
+        file_id = self._file_id(metadata["id"])
+        if probe and "size" not in metadata:
+            # A status probe can finalize an older session that did not request size.
+            url = f"{FICHIERS_URL}/{file_id}?supportsAllDrives=true&fields=size"
+            with self._requete("GET", url) as response:
+                size_metadata = json.load(response)
+            if not isinstance(size_metadata, dict) or "size" not in size_metadata:
+                raise StockageIndisponible("Drive n’a pas confirmé la taille du fichier.")
+            metadata["size"] = size_metadata["size"]
+        if "size" in metadata and str(metadata["size"]) != str(total):
+            raise StockageIndisponible("La taille du fichier enregistré ne correspond pas à l’envoi.")
+        return file_id
 
     @staticmethod
     def _file_id(file_id: str) -> str:
@@ -376,15 +412,10 @@ class GcsStockage(_ClientGoogle):
             raise StockageIndisponible("Cloud Storage n'a pas ouvert de session d'envoi.")
         return session
 
-    def envoyer_morceau(
-        self, session: str, debut: int, octets: bytes, total: int
-    ) -> str | None:
-        objet = self._relayer(session, debut, octets, total)
-        if objet is None:
-            return None
-        nom = str(objet.get("name") or "")
-        generation = str(objet.get("generation") or "")
-        if not nom or not re.fullmatch(r"[1-9][0-9]*", generation) or str(objet.get("size")) != str(total):
+    def _completed_file_id(self, metadata: dict, total: int, *, probe: bool) -> str:
+        nom = str(metadata.get("name") or "")
+        generation = str(metadata.get("generation") or "")
+        if not nom or not re.fullmatch(r"[1-9][0-9]*", generation) or str(metadata.get("size")) != str(total):
             raise StockageIndisponible("Cloud Storage n'a pas confirmé la version et la taille de l'objet.")
         return f"{VERSIONED_GCS}{generation}:{nom}"
 
@@ -424,6 +455,14 @@ class GcsStockage(_ClientGoogle):
             "storageClass": objet.get("storageClass"),
         }
 
+    def _send_buffer(self, session: str, pending: bytearray, start: int, total: int) -> UploadProgress:
+        data = bytes(pending[:MORCEAU])
+        receipt = self.upload_chunk(session, start, data, total)
+        if not start < receipt.offset <= start + len(data):
+            raise StockageIndisponible("Cloud Storage n’a pas confirmé la progression de la copie.")
+        del pending[:receipt.offset - start]
+        return receipt
+
     def copier_depuis(self, source: DriveStockage, file_id: str, object_name: str,
                       *, metadata: dict[str, Any]) -> dict[str, Any]:
         """Copie un fichier Drive dans le bucket. Google ne sait pas copier
@@ -445,20 +484,24 @@ class GcsStockage(_ClientGoogle):
             return existing
         session = self._open_upload(object_name, total, meta["mimeType"])
         empreinte = hashlib.md5()
-        tampon, envoye, fichier_id = bytearray(), 0, None
-        for bloc in source.lire(file_id).flux:
-            tampon.extend(bloc)
-            empreinte.update(bloc)
-            while len(tampon) >= MORCEAU:
-                morceau = bytes(tampon[:MORCEAU])
-                del tampon[:MORCEAU]
-                fichier_id = self.envoyer_morceau(session, envoye, morceau, total)
-                envoye += len(morceau)
-        if tampon or envoye < total:
-            fichier_id = self.envoyer_morceau(session, envoye, bytes(tampon), total)
-            envoye += len(tampon)
-        attendu = meta.get("md5Checksum")
-        if not fichier_id or envoye != total or empreinte.hexdigest() != attendu:
+        pending = bytearray()
+        receipt = UploadProgress(0)
+        for block in source.lire(file_id).flux:
+            if receipt.offset + len(pending) + len(block) > total:
+                raise StockageIndisponible("La taille de l’original a changé pendant la copie.")
+            pending.extend(block)
+            empreinte.update(block)
+            # If a receipt acknowledges only part of the block, keep the tail.
+            # The next write is again aligned unless it ends the whole file.
+            while len(pending) >= MORCEAU:
+                receipt = self._send_buffer(session, pending, receipt.offset, total)
+        if receipt.offset + len(pending) != total:
+            raise StockageIndisponible("La taille de l’original a changé pendant la copie.")
+        while pending:
+            receipt = self._send_buffer(session, pending, receipt.offset, total)
+        attendu = meta["md5Checksum"]
+        fichier_id = receipt.file_id
+        if not fichier_id or receipt.offset != total or empreinte.hexdigest() != attendu:
             raise StockageIndisponible("La copie ne correspond pas à l'original.")
         recu = self.metadonnees(fichier_id)
         if (str(recu.get("size")) != str(total)
@@ -492,12 +535,21 @@ class StockageMixte:
             raise StockageIndisponible("Un Drive est requis pour cet envoi.")
         return self.drive.ouvrir_envoi(nom, taille, type_)
 
+    def _session_store(self, session: str):
+        if session.startswith("https://storage.googleapis.com/") and self.gcs is not None:
+            return self.gcs
+        if session.startswith("https://www.googleapis.com/") and self.drive is not None:
+            return self.drive
+        raise StockageIndisponible("Le stockage de cette session d’envoi est indisponible.")
+
+    def upload_chunk(self, session: str, start: int, data: bytes, total: int) -> UploadProgress:
+        return self._session_store(session).upload_chunk(session, start, data, total)
+
+    def upload_progress(self, session: str, total: int) -> UploadProgress:
+        return self._session_store(session).upload_progress(session, total)
+
     def envoyer_morceau(self, session: str, debut: int, octets: bytes, total: int) -> str | None:
-        if session.startswith("https://storage.googleapis.com/") or self.drive is None:
-            if self.gcs is None:
-                raise StockageIndisponible("Le compte d’archives Cloud Storage reste à configurer.")
-            return self.gcs.envoyer_morceau(session, debut, octets, total)
-        return self.drive.envoyer_morceau(session, debut, octets, total)
+        return self._session_store(session).envoyer_morceau(session, debut, octets, total)
 
     def lire(self, fichier_id: str, plage: str = "") -> Plage:
         return self._pour(fichier_id).lire(fichier_id, plage)

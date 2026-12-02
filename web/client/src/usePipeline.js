@@ -168,7 +168,7 @@ async function envoyer(cle) {
       // L'erreur part aussi au serveur : sans elle, on ne saurait d'un
       // « network error » que ce qu'en dit la personne qui l'a eu.
       api.reportClientError({
-        job_id: job.job_id, stage: data.stage || '', file_name: fichier.name, message: data.message,
+        job_id: job.job_id, stage: data.stage || '', message: (data.message || '').slice(0, 4000),
       }).catch(() => {});
     }
   };
@@ -184,24 +184,26 @@ export function reprendre(cle) {
   if (reprises.has(cle)) envoyer(cle);
 }
 
-/** Interrompt une transcription : l'encodage s'arrête tout de suite, le
- *  serveur ne transcrit plus rien, et la réunion part à la corbeille. */
-export async function interrompre(cle) {
-  const tache = taches.get(cle);
+function stopLocalEncoding(cle) {
   workers.get(cle)?.terminate();
   workers.delete(cle);
   reprises.delete(cle);
   publier(cle, { etat: 'interrompu', message: '', erreur: '' });
-  if (tache?.jobId) await api.cancelJob(tache.jobId).catch(() => {});
 }
 
-/** Interrompt une réunion depuis la bibliothèque. Si elle s'encode dans
- *  cet onglet, l'encodage s'arrête aussitôt ; sinon, le serveur refusera
- *  les envois du navigateur qui l'encode ailleurs. */
+/** Interrompt la transcription suivie par l'écran de lancement. */
+export async function interrompre(cle) {
+  const jobId = taches.get(cle)?.jobId;
+  stopLocalEncoding(cle);
+  if (jobId) await api.cancelJob(jobId).catch(() => {});
+}
+
+/** Le serveur peut avoir déjà terminé pendant que la fiche est ouverte. */
 export async function interrompreReunion(jobId) {
+  const result = await api.cancelJob(jobId);
   const cle = [...taches.entries()].find(([, t]) => t.jobId === jobId)?.[0];
-  if (cle) return interrompre(cle);
-  return api.cancelJob(jobId);
+  if (cle) stopLocalEncoding(cle);
+  return result;
 }
 
 /** Toutes les transcriptions lancées depuis cet onglet. */

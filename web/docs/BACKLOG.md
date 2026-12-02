@@ -103,7 +103,7 @@ ou donnée réelle modifiée. Voir [le périmètre et les preuves](KEYCLOAK-IDEN
 |---|-------|------|
 | 1 | Accès Odoo relayé par le broker | en attente du portail |
 | 2 | Un modèle de transcription moins cher, ou européen | prochain sujet |
-| 2 bis | Garder en base les erreurs du navigateur | prêt |
+| 2 bis | Garder en base les erreurs du navigateur | implémenté et testé |
 | 3 | Un serveur MCP | prêt (les jetons d'API existent) |
 | 4 | Supprimer l'original en local après envoi | prêt |
 | 5 | Stockage des vidéos : passer de Google Drive à GCS | pilote en revue, validation Portail attendue |
@@ -126,11 +126,20 @@ final, pas un brouillon.
 
 ## Garder en base les erreurs du navigateur
 
-**Pourquoi** : `/api/client-errors` ne fait qu’écrire dans le journal du
-conteneur, effacé à chaque redéploiement. Le 22/10, la cause de l’échec
-d’archivage de la réunion 352 était déjà perdue. Une table courte (réunion,
-étape, message, navigateur, date), purgée après quelques semaines, suffit ;
-pas d’écran dédié tant que personne n’en a besoin.
+La table SQLite `client_errors` conserve les diagnostics après un redémarrage.
+Pour enquêter sur une réunion, filtrer sur `job_id` et lire `created_at`,
+`stage`, `message` et `browser`. Une erreur survenue avant la création
+de la réunion se rattache uniquement au compte. Le serveur réduit le
+message à une cause technique connue ou à « Erreur non identifiée ».
+Pour le navigateur, il garde la famille et la version majeure.
+
+La limite est de 200 diagnostics par compte. Une purge au démarrage puis
+quotidienne efface ceux qui ont atteint 30 jours. Supprimer définitivement
+une réunion efface aussi ses diagnostics rattachés.
+
+Si le navigateur refuse l’espace temporaire de compression, la file
+poursuit les archivages suivants. Un audio local entier peut être archivé
+tel quel. Pour un audio rogné, l’archivage s’interrompt avant l’envoi.
 
 ## Un modèle de transcription moins cher, ou européen
 

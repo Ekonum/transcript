@@ -71,6 +71,7 @@ def _settings(root: Path, **overrides) -> Settings:
         dev_api_key="cle-de-test",
         # The suite simulates Gemini; OpenAI context has its own tests.
         context_default="gemini",
+        openai_context_sol_fast=False,
     )
     base.update(overrides)
     return Settings(**base)
@@ -575,6 +576,19 @@ class OdooMessageLisibleTest(unittest.TestCase):
 
 
 class OdooPackDeContexteTest(unittest.TestCase):
+    def test_l_enquete_peut_lire_la_description_meme_si_les_notes_sont_refusees(self):
+        from unittest.mock import patch
+        from app.odoo import OdooGateway
+        from odoo_client import OdooError
+
+        gateway = OdooGateway(url="https://odoo.test", database="test", login="test", api_key="test")
+        record = {"id": 31, "name": "Atelier fictif", "description": "<p>Réception des stocks</p>"}
+        with patch("odoo_client._json2_call", side_effect=[[record], OdooError("Notes indisponibles")]) as rpc:
+            summary = gateway.resume_dossier("project.project", 31)
+        self.assertEqual(summary["description"], "Réception des stocks")
+        self.assertEqual(summary["chatter"], [])
+        self.assertIn("description", rpc.call_args_list[0].args[3]["fields"])
+
     def test_le_pack_passe_par_les_vraies_fonctions_du_client(self):
         """Ce chemin n'était couvert que par une fausse passerelle : un
         appel à la mauvaise signature n'a été vu qu'en production."""
@@ -1644,6 +1658,20 @@ class ConfirmationTestCase(unittest.TestCase):
         # Le dossier de la seconde enquête se propose juste en dessous.
         self.assertEqual(conclusion.autres[0]["id"], 364)
         self.assertIn("certitude ramenée", " ".join(conclusion.journal))
+
+    def test_meme_dossier_mais_confirmation_probable_demande_une_validation(self):
+        conclusion = self._confirmer(
+            [
+                _appel("conclure", modele="crm.lead", record_id=364,
+                       confiance="certaine", raison="Le dossier semble correspondre."),
+                _appel("conclure", modele="crm.lead", record_id=364,
+                       confiance="probable", raison="Le sujet demeure ambigu."),
+            ],
+            self.FICHES,
+        )
+        self.assertEqual(conclusion.dossier["id"], 364)
+        self.assertEqual(conclusion.confiance, "probable")
+        self.assertEqual(conclusion.autres, [])
 
     def test_une_conclusion_moins_que_certaine_ne_coute_pas_un_second_tour(self):
         conclusion = self._confirmer(

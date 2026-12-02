@@ -124,6 +124,7 @@ class Settings:
     # Préparation 1888 : aucun changement de mode implicite à l'installation.
     openai_transcription: bool = False
     openai_context: bool = False
+    openai_context_sol_fast: bool = True
     # Context search and text steps, until an administrator picks in « Mon
     # compte ». OpenAI by default: free credits, no loss on reasoning tasks.
     context_default: str = "openai"
@@ -141,6 +142,7 @@ class Settings:
     # Dedicated identity for the archive pilot.
     gcs_bucket: str = ""
     gcs_service_account: str = ""
+    gemini_key_source: str = "vault"
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -158,6 +160,7 @@ class Settings:
             chunk_dir=Path(os.environ.get("EKOVIDEO_WEB_CHUNKS", state / "chunks")),
             openai_transcription=_flag("EKOVIDEO_OPENAI_TRANSCRIPTION"),
             openai_context=_flag("EKOVIDEO_OPENAI_CONTEXT"),
+            openai_context_sol_fast=_flag("EKOVIDEO_OPENAI_CONTEXT_SOL_FAST", default=True),
             context_default=os.environ.get("EKOVIDEO_CONTEXT_PROVIDER", "openai").strip().lower(),
             openai_item=os.environ.get("EKONUM_OPENAI_ITEM", "Ekonum - OpenAI Platform Transcript key").strip(),
             dev_openai_key=os.environ.get("OPENAI_API_KEY", "").strip() if dev else "",
@@ -175,6 +178,7 @@ class Settings:
             access_team_domain=team,
             access_aud=os.environ.get("EKOVIDEO_ACCESS_AUD", "").strip(),
             broker_url=_broker_url(),
+            gemini_key_source=os.environ.get("EKOVIDEO_GEMINI_KEY_SOURCE", "vault").strip(),
             broker_token=os.environ.get("EKONUM_TOKEN", "").strip(),
             broker_client_id=os.environ.get("EKONUM_CLIENT_ID", "transcript").strip(),
             broker_client_secret=os.environ.get("EKONUM_CLIENT_SECRET", "").strip(),
@@ -230,5 +234,5 @@ class Settings:
             ),
             dev_mode=dev,
             dev_user_email=os.environ.get("EKOVIDEO_DEV_USER", "dev@ekonum.fr").strip(),
-            dev_api_key=os.environ.get("GEMINI_API_KEY", "").strip(),
+            dev_api_key=os.environ.get("GEMINI_API_KEY", "").strip() if dev else "",
         )
