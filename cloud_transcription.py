@@ -37,6 +37,8 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
+from cloud_http import direct_opener
+
 try:
     import certifi
 except ImportError:  # pragma: no cover - certifi ships with the bundle
@@ -1251,12 +1253,14 @@ def _ssl_context() -> ssl.SSLContext:
 
 
 def _friendly_http_error(
-    exc: urllib.error.HTTPError, provider_label: str = "Gemini"
+    exc: urllib.error.HTTPError, provider_label: str = "Gemini", *, credential: str = ""
 ) -> CloudTranscriptionError:
     try:
         body = exc.read().decode("utf-8", errors="replace")
     except Exception:
         body = ""
+    if credential:
+        body = body.replace(credential, "[masquée]")
     detail = ""
     try:
         payload = json.loads(body)
@@ -1274,6 +1278,8 @@ def _friendly_http_error(
             ).strip()
     except Exception:
         detail = body[:300].strip()
+    if credential:
+        detail = detail.replace(credential, "[masquée]")
     if exc.code in {401, 403}:
         return CloudTranscriptionError(
             f"Clé API {provider_label} refusée. Vérifiez la clé dans Réglages → "
@@ -1317,20 +1323,21 @@ class GeminiClient:
             )
         self.api_key = key
         self.timeout = timeout
-        self._opener = opener
-        self._context = None if opener else _ssl_context()
+        self._opener = opener or direct_opener(context=_ssl_context())
 
     # -- low-level ----------------------------------------------------
 
     def _open(self, request: urllib.request.Request) -> Any:
+        # Upload session addresses come from a response. Both the meeting
+        # audio and the key belong only at the configured Google origin.
+        if not request.full_url.startswith(GEMINI_API_BASE + "/"):
+            raise CloudTranscriptionError("Destination Gemini non autorisée.")
         try:
-            if self._opener is not None:
-                return self._opener(request, timeout=self.timeout)
-            return urllib.request.urlopen(
-                request, timeout=self.timeout, context=self._context
-            )
+            return self._opener(request, timeout=self.timeout)
         except urllib.error.HTTPError as exc:
-            raise _friendly_http_error(exc) from exc
+            if 300 <= exc.code < 400:
+                raise CloudTranscriptionError("Redirection Gemini refusée.", status=exc.code) from None
+            raise _friendly_http_error(exc, credential=self.api_key) from None
         except urllib.error.URLError as exc:
             raise CloudTranscriptionError(
                 f"Impossible de joindre l'API Gemini : {exc.reason}. "

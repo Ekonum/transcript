@@ -14,6 +14,8 @@ import threading
 import jwt
 from jwt import PyJWKClient
 
+from .secrets import USER_AGENT
+
 _CERTS_PATH = "/cdn-cgi/access/certs"
 
 
@@ -140,7 +142,10 @@ class _PinnedJWKClient(PyJWKClient):
 
         data = None
         try:
-            request = Request(self.uri, headers={'Accept': 'application/json'})
+            # Identify the HTTP client to the edge, as in the Keycloak token exchange.
+            request = Request(
+                self.uri, headers={'Accept': 'application/json', 'User-Agent': USER_AGENT},
+            )
             with build_opener(NoRedirect()).open(request, timeout=self.timeout) as response:
                 body = response.read(262145)
                 if len(body) > 262144:
