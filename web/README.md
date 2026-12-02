@@ -252,8 +252,13 @@ propriétaire de l'application web.
 | `PATCH /api/mobile/recordings/{id}` | Un morceau à `Upload-Offset`, au plus 16 Mio, multiple de 256 Kio sauf le dernier ; `Upload-Checksum: sha256 …` vérifié (460 sinon) |
 | `POST /api/mobile/recordings/{id}/done` | 409 tant que tout n'est pas reçu ; sinon le lien `/?reunion=<id>` et le texte de la notification que le téléphone affiche tel quel. Le téléphone n'efface son fichier qu'après cette réponse |
 
-Si le stockage ne confirme pas le dernier morceau, Transcript répond 502.
-Le téléphone conserve sa copie et reprend à la position renvoyée par `HEAD`.
+Si Drive ne confirme qu’une partie du morceau, Transcript répond 502 et indique
+le nombre exact d’octets reçus dans `Upload-Offset`. Après une erreur ou une
+coupure, le téléphone conserve sa copie et appelle `HEAD`. Tant qu’un envoi est
+ouvert, cette requête relit sa progression chez Drive. Elle peut aussi retrouver
+un fichier terminé dont la dernière réponse s’est perdue. Le téléphone reprend
+à l’octet indiqué puis demande le reçu avec `done`.
+[Protocole de reprise Google Drive](https://developers.google.com/workspace/drive/api/guides/manage-uploads#resume-upload).
 
 Le jeton est celui de la personne : `aud` = transcript, `azp` =
 `ekonum-device` (`EKOVIDEO_KEYCLOAK_DEVICE_PARTY`), admis sur ces routes

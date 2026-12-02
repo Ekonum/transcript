@@ -1444,9 +1444,21 @@ class Database:
             ).fetchone()
         return dict(row) if row else None
 
-    def set_video_received(self, job_id: int, received: int) -> None:
+    def record_mobile_receipt(
+        self, job_id: int, session: str, previous: int, received: int, file_id: str | None,
+    ) -> bool:
+        """Commit a receipt only if no concurrent request has advanced or replaced this upload."""
         with self.connect() as conn:
-            conn.execute("UPDATE jobs SET video_received = ? WHERE id = ?", (int(received), job_id))
+            result = conn.execute(
+                "UPDATE jobs SET video_received = ?, "
+                "video_file_id = COALESCE(?, video_file_id), "
+                "video_uploaded_at = COALESCE(?, video_uploaded_at), "
+                "video_session = ? "
+                "WHERE id = ? AND video_session = ? AND COALESCE(video_received, 0) = ?",
+                (received, file_id, datetime.now().isoformat(timespec="seconds") if file_id else None,
+                 None if file_id else session, job_id, session, previous),
+            )
+            return result.rowcount == 1
 
     def unfinished_mac_job(self, owner_id: int, checksum: str) -> dict[str, Any] | None:
         """La réunion créée pour un envoi depuis le Mac et restée sans
