@@ -217,6 +217,12 @@ position exacte. La progression atteint 100 % lorsque la taille totale et
 le reçu final correspondent au fichier. Pendant un remplacement, l’ancienne
 archive reste lisible jusqu’à la confirmation de la nouvelle.
 
+La fiche, la bibliothèque et la récupération utilisent la taille de l’archive
+lisible. Le suivi d’envoi utilise la taille du fichier en cours de transfert.
+Pour un remplacement commencé avant cette distinction, la taille de l’ancienne
+archive peut rester inconnue. La prochaine lecture la retrouve dans les
+en-têtes du fichier. Ouvrir la bibliothèque ne déclenche aucune lecture.
+
 Un onglet ouvert avant un déploiement peut encore référencer un ancien
 worker. Le signal de démarrage du module distingue ce cas d'une erreur
 de fichier : un échec avant ce signal affiche « Recharger la page », sans
