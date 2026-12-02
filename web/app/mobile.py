@@ -21,9 +21,13 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import fcntl
 import hashlib
 import json
 import re
+import time
+from contextlib import contextmanager
+from pathlib import Path
 from typing import Any, Callable
 
 from fastapi import FastAPI, HTTPException, Request, Response, status
@@ -41,6 +45,28 @@ AUDIO_TYPES = {"audio/aac", "audio/aacp", "audio/mp4", "audio/m4a", "audio/x-m4a
                "audio/mpeg", "audio/ogg", "audio/webm", "audio/wav"}
 EXTENSIONS = {"audio/aac": "aac", "audio/aacp": "aac", "audio/mpeg": "mp3", "audio/ogg": "ogg",
               "audio/webm": "webm", "audio/wav": "wav"}
+
+
+@contextmanager
+def creation_lock(db_path: Path, owner_id: int, checksum: str):
+    """Serialize matching creates across workers without locking SQLite during a storage request."""
+    directory = db_path.parent / f".{db_path.name}.mobile-locks"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    # A bounded number of empty lock files, including after years of use.
+    slot = (owner_id ^ int(checksum[:2], 16)) & 255
+    with (directory / f"{slot:02x}").open("ab") as lock:
+        deadline = time.monotonic() + 2
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE,
+                                        "Ouverture de l’envoi en cours. Réessayer.",
+                                        headers={"Tus-Resumable": TUS_VERSION, "Retry-After": "1"}) from None
+                time.sleep(0.05)
+        yield
 
 
 def parse_metadata(header: str) -> dict[str, str]:
@@ -136,28 +162,36 @@ def register_mobile_routes(
             duration = 0.0
         recorded_at = meeting_date(meta.get("recorded_at", "")) if meta.get("recorded_at") else None
 
-        existing = db.mobile_job(owner_id, sha256)
-        if existing:
-            if int(existing["video_bytes"] or 0) != length:
+        with creation_lock(db.path, owner_id, sha256):
+            existing = db.mobile_job(owner_id, sha256)
+            if existing and existing["video_bytes"] is not None and int(existing["video_bytes"]) != length:
                 raise HTTPException(status.HTTP_409_CONFLICT,
                                     "Même empreinte, taille différente.", headers=tus_headers)
-            return Response(status_code=status.HTTP_201_CREATED,
-                            headers={**tus_headers, "Location": f"{base}/{existing['id']}"})
-
-        name = (meta.get("filename") or "").strip()[:200] or f"Réunion {recorded_at or ''}".strip()
-        job_id = db.create_job(
-            owner_id=owner_id, filename=name, duration_seconds=duration, model="", language="fr",
-            context={"recovered_from": "mobile", "checksum": sha256}, chunks=[],
-        )
-        db.set_meeting_date(job_id, recorded_at)
-        db.set_job_status(job_id, "recovered")
-        try:
-            session = storage().ouvrir_envoi(
-                f"transcript-{job_id}.{EXTENSIONS.get(mime, 'm4a')}", length, mime)
-        except StockageIndisponible as exc:
-            db.discard_import_draft(job_id, owner_id, "mobile", checksum=sha256)
-            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc), headers=tus_headers) from exc
-        db.ouvrir_envoi_video(job_id, session, length)
+            if existing and (existing["video_session"] or existing["video_file_id"]):
+                return Response(status_code=status.HTTP_201_CREATED,
+                                headers={**tus_headers, "Location": f"{base}/{existing['id']}"})
+            if existing:
+                # The worker may have stopped between creating the row and
+                # saving the storage session. Reuse its original meeting ID.
+                job_id = int(existing["id"])
+            else:
+                name = (meta.get("filename") or "").strip()[:200] or f"Réunion {recorded_at or ''}".strip()
+                job_id = db.create_job(
+                    owner_id=owner_id, filename=name, duration_seconds=duration, model="", language="fr",
+                    context={"recovered_from": "mobile", "checksum": sha256}, chunks=[],
+                )
+            if recorded_at and (not existing or not existing["meeting_date"]):
+                db.set_meeting_date(job_id, recorded_at)
+            if not existing or existing["status"] == "en_attente":
+                db.set_job_status(job_id, "recovered")
+            try:
+                session = storage().ouvrir_envoi(
+                    f"transcript-{job_id}.{EXTENSIONS.get(mime, 'm4a')}", length, mime)
+            except StockageIndisponible as exc:
+                if not existing:
+                    db.discard_import_draft(job_id, owner_id, "mobile", checksum=sha256)
+                raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc), headers=tus_headers) from exc
+            db.ouvrir_envoi_video(job_id, session, length)
         return Response(status_code=status.HTTP_201_CREATED,
                         headers={**tus_headers, "Location": f"{base}/{job_id}"})
 
