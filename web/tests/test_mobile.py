@@ -296,7 +296,7 @@ class MobileRecordingTests(unittest.TestCase):
             self.db.create_job(**args)
             ready = self.db.create_job(**args)
             self.db.ouvrir_envoi_video(ready, "test-session", len(self.audio))
-            self.db.terminer_envoi_video(ready, "test-file")
+            self.assertTrue(self.db.record_upload_receipt(ready, "test-session", 0, len(self.audio), "test-file"))
             retry = self.create(client)
             self.assertEqual(retry.headers["Location"], f"/api/mobile/recordings/{ready}")
             self.assertEqual(self.drive.sessions, {})
