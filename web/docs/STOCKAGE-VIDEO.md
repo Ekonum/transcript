@@ -31,9 +31,9 @@ La contrainte `iam.disableServiceAccountKeyCreation` reste en place : aucune cl�
 
 Sans l'une des trois, la fonction disparaît de l'interface — rien ne casse.
 
-## Refaire, ou faire tourner la clé
+## Reconfigurer le Drive partagé ou renouveler sa clé
 
-Tout le côté Google tient dans `bin/provisionner_gcp.sh`, idempotent :
+Le script historique `bin/provisionner_gcp.sh` configure le Drive partagé. La demande de bucket et de droits Cloud Storage passe par le Portail.
 
 ```bash
 gcloud auth login --enable-gdrive-access --force          # un humain, une fois

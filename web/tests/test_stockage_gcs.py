@@ -155,18 +155,22 @@ class GcsStockageTestCase(unittest.TestCase):
         self.bucket = FakeBucket()
         self.gcs = _gcs(self.bucket)
 
+    def _start_pilot_upload(self, size, content=b"fixture"):
+        name = self.gcs.migration_object(7, "drive-file", hashlib.md5(content).hexdigest())
+        return self.gcs._open_upload(name, size, "video/mp4")
+
     def test_resumable_upload_gives_a_gs_id(self):
-        session = self.gcs.ouvrir_envoi("transcript-7.mp4", 10, "video/mp4")
+        session = self._start_pilot_upload(10)
         self.assertIsNone(self.gcs.envoyer_morceau(session, 0, b"01234", 10))
         file_id = self.gcs.envoyer_morceau(session, 5, b"56789", 10)
         self.assertTrue(file_id.startswith(BUCKET_GCS + "ekonum-transcript:1:reunions/"))
-        self.assertTrue(file_id.endswith("-transcript-7.mp4"))
+        self.assertIn("/pilote/7/", file_id)
         self.assertEqual(self.bucket.objects[file_id.split(":", 3)[3]], b"0123456789")
 
-    def test_two_uploads_of_the_same_name_do_not_overwrite(self):
+    def test_two_versions_of_the_same_drive_file_do_not_overwrite(self):
         ids = []
         for content in (b"old", b"new"):
-            session = self.gcs.ouvrir_envoi("transcript-7.mp4", 3)
+            session = self._start_pilot_upload(3, content)
             ids.append(self.gcs.envoyer_morceau(session, 0, content, 3))
         self.assertNotEqual(ids[0], ids[1])
         self.assertEqual(b"".join(self.gcs.lire(ids[0]).flux), b"old")
@@ -183,7 +187,7 @@ class GcsStockageTestCase(unittest.TestCase):
         self.assertEqual(meta["id"], "gsb:ekonum-transcript:1:reunions/a b.mp4")
 
     def test_reference_never_reads_a_newer_generation(self):
-        session = self.gcs.ouvrir_envoi("v.mp4", 3)
+        session = self._start_pilot_upload(3)
         file_id = self.gcs.envoyer_morceau(session, 0, b"old", 3)
         name = file_id.split(":", 3)[3]
         self.bucket.generations[name] += 1
@@ -196,7 +200,7 @@ class GcsStockageTestCase(unittest.TestCase):
 
     def test_mixed_session_probe_recovers_exact_offset_and_versioned_receipt(self):
         mix = StockageMixte(self.gcs, FakeDrive({}))
-        session = self.gcs.ouvrir_envoi("test.mp4", 12)
+        session = self._start_pilot_upload(12)
         self.assertEqual(mix.upload_progress(session, 12), module.UploadProgress(0))
         self.bucket.partial_next = 3
         self.assertEqual(mix.upload_chunk(session, 0, b"abcdefgh", 12), module.UploadProgress(3))
@@ -211,11 +215,11 @@ class GcsStockageTestCase(unittest.TestCase):
         drive = FakeDrive({"d1": original})
         self.bucket.partial_next = 3
         with mock.patch.object(module, "MORCEAU", 8):
-            obj = self.gcs.copier_depuis(drive, "d1", "reunions/pilote/1/test", metadata=drive.metadonnees("d1"))
+            obj = self.gcs.copier_depuis(drive, "d1", 1, metadata=drive.metadonnees("d1"))
         self.assertEqual(b"".join(self.gcs.lire(obj["id"]).flux), original)
 
     def test_scoped_pointer_cannot_be_read_in_another_bucket(self):
-        session = self.gcs.ouvrir_envoi("v.mp4", 3)
+        session = self._start_pilot_upload(3)
         file_id = self.gcs.envoyer_morceau(session, 0, b"abc", 3)
         other_transport = mock.Mock()
         other = GcsStockage(lambda: "unused", "another-bucket", opener=other_transport)
@@ -225,6 +229,16 @@ class GcsStockageTestCase(unittest.TestCase):
         old_id = "gsv:" + file_id.split(":", 2)[2]
         self.assertEqual(b"".join(self.gcs.lire(old_id).flux), b"abc")
 
+    def test_audio_and_arbitrary_object_names_are_rejected_before_cloud_access(self):
+        drive = FakeDrive({"f1": b"audio"})
+        meta = {**drive.metadonnees("f1"), "mimeType": "audio/mp4"}
+        with self.assertRaises(module.ArchiveExcluded):
+            self.gcs.copier_depuis(drive, "f1", 1, metadata=meta)
+        with self.assertRaises(StockageIndisponible):
+            self.gcs._open_upload("unrelated-object", 4, "video/mp4")
+        self.assertEqual(self.bucket.calls, [])
+        self.assertEqual(drive.downloaded, [])
+
     def test_refuses_a_drive_id(self):
         with self.assertRaises(StockageIndisponible):
             self.gcs.lire("1AbCdEfDriveId")
@@ -232,7 +246,7 @@ class GcsStockageTestCase(unittest.TestCase):
     def test_copy_from_drive_streams_and_verifies(self):
         drive = FakeDrive({"d1": b"x" * 23})
         with mock.patch.object(module, "MORCEAU", 8):
-            copy = self.gcs.copier_depuis(drive, "d1", "reunions/pilote/1/test", metadata=drive.metadonnees("d1"))
+            copy = self.gcs.copier_depuis(drive, "d1", 1, metadata=drive.metadonnees("d1"))
         self.assertEqual(int(copy["size"]), 23)
         self.assertEqual(self.bucket.objects[copy["id"].split(":", 3)[3]], b"x" * 23)
 
@@ -240,7 +254,7 @@ class GcsStockageTestCase(unittest.TestCase):
         drive = FakeDrive({"d1": b"abcdefgh"})
         self.bucket.corrupt = True
         with self.assertRaises(StockageIndisponible):
-            self.gcs.copier_depuis(drive, "d1", "reunions/pilote/1/test", metadata=drive.metadonnees("d1"))
+            self.gcs.copier_depuis(drive, "d1", 1, metadata=drive.metadonnees("d1"))
         self.assertEqual(len(self.bucket.objects), 1)
         self.assertNotIn("DELETE", {method for method, _ in self.bucket.calls})
 

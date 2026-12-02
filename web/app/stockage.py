@@ -26,7 +26,6 @@ import hashlib
 import json
 import logging
 import re
-import uuid
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -230,9 +229,7 @@ class DriveStockage(_ClientGoogle):
         opener: Callable[..., Any] | None = None,
         lecture_seule: bool = False,
     ) -> None:
-        """``lecture_seule`` : sans Drive partagé, pour lire seulement —
-        les vidéos restées dans Drive, ou l'enregistrement Meet qu'on
-        récupère vers GCS."""
+        """Sans dossier partagé, seule la lecture des médias Drive reste possible."""
         if jeton is None or not (dossier_id or lecture_seule):
             raise StockageIndisponible("Stockage vidéo non configuré.")
         super().__init__(jeton, opener)
@@ -427,18 +424,15 @@ class GcsStockage(_ClientGoogle):
         path = f"{GCS_OBJETS_URL.format(bucket=self._bucket)}/{urllib.parse.quote(name, safe='')}"
         return f"{path}?{urllib.parse.urlencode(query)}" if query else path
 
-    def ouvrir_envoi(self, nom: str, taille: int, type_: str = "video/mp4") -> str:
-        """Comme Drive, une session reprenable dont l'adresse reste côté
-        serveur. Le nom porte un préfixe unique : remplacer une vidéo
-        écrit un nouvel objet, l'ancien n'est effacé qu'ensuite."""
-        return self._open_upload(f"{self._prefixe}{uuid.uuid4().hex}-{nom}", taille, type_)
-
     def migration_object(self, job_id: int, drive_id: str, md5: str) -> str:
         # A retry after a lost response must find the same immutable object.
         digest = hashlib.sha256(f"{drive_id}:{md5}".encode()).hexdigest()
         return f"{self._prefixe}pilote/{job_id}/{digest}"
 
     def _open_upload(self, objet: str, taille: int, type_: str) -> str:
+        pilot_path = re.escape(self._prefixe) + r"pilote/[1-9][0-9]*/[0-9a-f]{64}"
+        if not type_.startswith("video/") or not re.fullmatch(pilot_path, objet):
+            raise StockageIndisponible("Cloud Storage accepte uniquement les vidéos sélectionnées pour le pilote.")
         reponse = self._requete(
             "POST",
             GCS_ENVOI_URL.format(bucket=self._bucket) + "?"
@@ -507,13 +501,17 @@ class GcsStockage(_ClientGoogle):
         del pending[:receipt.offset - start]
         return receipt
 
-    def copier_depuis(self, source: DriveStockage, file_id: str, object_name: str,
+    def copier_depuis(self, source: DriveStockage, file_id: str, job_id: int,
                       *, metadata: dict[str, Any]) -> dict[str, Any]:
         """Copie un fichier Drive dans le bucket. Google ne sait pas copier
         de l'un à l'autre : le serveur relaie, morceau par morceau, sans
         rien poser sur le disque. L'empreinte MD5 de Drive est vérifiée
         sur ce qui est passé, puis sur ce que GCS dit avoir reçu."""
         meta = metadata
+        if (job_id <= 0 or meta.get("id") != file_id or not str(meta.get("mimeType") or "").startswith("video/")
+                or not re.fullmatch(r"[a-fA-F0-9]{32}", str(meta.get("md5Checksum") or ""))):
+            raise ArchiveExcluded("La vidéo sélectionnée pour le pilote n’a pas été confirmée.")
+        object_name = self.migration_object(job_id, file_id, meta["md5Checksum"])
         total = int(meta.get("size") or 0)
         if total <= 0:
             raise StockageIndisponible("Fichier Drive vide ou sans taille.")

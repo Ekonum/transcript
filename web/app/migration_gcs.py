@@ -71,7 +71,7 @@ def migrate(db: Database, storage: StockageMixte, *, job_ids: set[int], out=sys.
                         or str(target.get("size")) != str(job["video_bytes"])):
                     raise StockageIndisponible("La copie conservée demande une vérification.")
             else:
-                target = storage.gcs.copier_depuis(storage.drive, drive_id, object_name, metadata=meta)
+                target = storage.gcs.copier_depuis(storage.drive, drive_id, job_id, metadata=meta)
             latest = storage.drive.managed_video_metadata(drive_id, job["video_bytes"], shared_drive)
             if latest["md5Checksum"] != meta["md5Checksum"]:
                 raise StockageIndisponible("L’original Drive a changé pendant la copie.")
