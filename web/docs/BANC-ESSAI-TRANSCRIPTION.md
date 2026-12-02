@@ -26,16 +26,15 @@ mention dans le CRM n’est pas une preuve qu’un mot a été prononcé.
 
 ## Préparer la référence Gemini
 
-Google documente [Gemini 4 Carbon](https://aistudio.google.com/docs/models/gemini-4-carbon)
-pour l’audio, la sortie structurée et le raisonnement élevé. Préparer un
-extrait MP3 ou WAV, sa durée en secondes et le contexte JSON documenté.
+Une nouvelle référence nécessite un appel Gemini facturé. Utiliser uniquement
+la clé autorisée pour le projet d’essai, avec sa propre facturation. Tant que
+ce projet ne dispose pas de clé dédiée, utiliser les références privées déjà
+préparées. Leur comparaison fonctionne hors ligne.
 
-```sh
-export EKONUM_IDENTITY=codex
-ekonum-secret run --secret TRANSCRIPT_GOOGLE_KEY="Ekonum - API Google Gemini#Clé API" -- \
-  python -m transcription_eval.reference --audio A.mp3 --duration 125 \
-  --context A-contexte.json --output A-carbon.json
-```
+Pour générer un brouillon autorisé, le broker injecte `TRANSCRIPT_GOOGLE_KEY`
+dans le processus `python -m transcription_eval.reference`. Celui-ci prend en
+entrée `--audio` (MP3 ou WAV), `--duration` (secondes), `--context` (JSON)
+et `--output` (nouveau fichier privé).
 
 La sortie contient l’empreinte des entrées, le nom et la version renvoyée par
 le modèle, le verbatim horodaté, les passages incertains, le temps et les
@@ -99,7 +98,9 @@ Le programme mesure les différences de mots dans l’ordre du verbatim et
 après appariement optimal des groupes de voix. Il exige l’empreinte du même
 audio et un étalon relu. Une variante avec un cas manquant, un échec, ou
 plus d’erreurs sur un des trois critères de qualité que le témoin sur un cas
-ne peut pas être retenue. L’ordre départage ensuite par la qualité agrégée,
+ne peut pas être retenue. Lors de la confirmation, le programme vérifie
+qu’aucun audio de réserve n’a déjà servi à la mise au point, à partir de
+l’empreinte des octets. L’ordre départage ensuite par la qualité agrégée,
 le coût et le temps. Les mesures à faible échantillon sont exploratoires.
 Répéter les finalistes pour mesurer la dispersion avant de conclure. Si un
 goulot est dans la sonde, mesurer la préparation en arrière-plan avant

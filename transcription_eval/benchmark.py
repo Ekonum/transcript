@@ -89,6 +89,14 @@ def measure_run(path: Path, reference_path: Path, reference: dict) -> dict:
     }
 
 
+def audio_digest(reference: dict) -> str:
+    digest = reference.get("audio_sha256")
+    if (not isinstance(digest, str) or len(digest) != 64
+            or any(c not in "0123456789abcdef" for c in digest)):
+        raise ValueError("Empreinte audio absente ou invalide.")
+    return digest
+
+
 def benchmark(path: Path, split: str) -> dict:
     corpus = json.loads(path.read_text(encoding="utf-8"))
     baseline = corpus["baseline"]
@@ -99,14 +107,21 @@ def benchmark(path: Path, split: str) -> dict:
     if baseline not in variants or len(variants) < 2:
         raise ValueError("Une référence de production et au moins une variante sont requises.")
 
+    dev_audio = set()
+    if split == "holdout":
+        for case in corpus["cases"].values():
+            if case["split"] == "dev":
+                dev_reference = (path.parent / case["reference"]).read_text(encoding="utf-8")
+                dev_audio.add(audio_digest(json.loads(dev_reference)))
+
     metrics: dict[str, dict] = {variant: {} for variant in variants}
     for alias, case in cases.items():
         reference_path = path.parent / case["reference"]
         reference = json.loads(reference_path.read_text(encoding="utf-8"))
-        digest = reference.get("audio_sha256")
-        if (reference.get("reviewed_at_audio") is not True or not isinstance(digest, str)
-                or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest)):
-            raise ValueError(f"Référence à réécouter ou empreinte manquante : {alias}.")
+        if reference.get("reviewed_at_audio") is not True:
+            raise ValueError(f"Référence à réécouter : {alias}.")
+        if audio_digest(reference) in dev_audio:
+            raise ValueError(f"Audio de réserve déjà utilisé pour la mise au point : {alias}.")
         for variant, runs in variants.items():
             run_path = runs.get(alias)
             metrics[variant][alias] = (

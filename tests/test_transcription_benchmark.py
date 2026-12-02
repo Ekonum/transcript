@@ -16,6 +16,31 @@ def speech(speaker, text):
 
 
 class ScoringTests(unittest.TestCase):
+    def test_holdout_rejects_a_dev_recording_even_under_another_filename(self):
+        with TemporaryDirectory() as dirname:
+            root = Path(dirname)
+            dev_sha, holdout_sha = "b" * 64, "c" * 64
+            ref = {"reviewed_at_audio": True, "audio_sha256": dev_sha,
+                   "segments": [speech("A", "bonjour")]}
+            result = {"segments": ref["segments"], "critical_errors": 0, "cost_usd": 1,
+                      "latency_seconds": 1, "status": "complete"}
+            (root / "run.json").write_text(json.dumps({**result, "audio_sha256": dev_sha}))
+            (root / "tuning.json").write_text(json.dumps(ref))
+            (root / "reserve.json").write_text(json.dumps(ref))
+            path = root / "corpus.json"
+            path.write_text(json.dumps({
+                "baseline": "current",
+                "cases": {"A": {"split": "dev", "reference": "tuning.json"},
+                          "B": {"split": "holdout", "reference": "reserve.json"}},
+                "variants": {"current": {"B": "run.json"}, "candidate": {"B": "run.json"}},
+            }))
+            with self.assertRaisesRegex(ValueError, "mise au point"):
+                benchmark(path, "holdout")
+            ref["audio_sha256"] = holdout_sha
+            (root / "reserve.json").write_text(json.dumps(ref))
+            (root / "run.json").write_text(json.dumps({**result, "audio_sha256": holdout_sha}))
+            self.assertTrue(benchmark(path, "holdout")["variants"]["candidate"]["eligible"])
+
     def test_anonymous_names_can_change_but_wrong_speaker_groups_cost_errors(self):
         reference = [speech("A", "oui"), speech("B", "demain"), speech("A", "parfait")]
         renamed = [speech("2", "oui"), speech("1", "demain"), speech("2", "parfait")]
