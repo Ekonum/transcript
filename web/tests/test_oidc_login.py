@@ -126,6 +126,38 @@ class OidcLoginTests(unittest.TestCase):
                                follow_redirects=False)
         self.assertEqual(again.headers["location"], "/oidc/login")
 
+    def test_html_retry_after_token_failure_preserves_the_meeting(self):
+        with self.client() as client:
+            client.headers["accept"] = "text/html"
+            self.keycloak.next_claims = dict(nonce="different")
+            query, back = self._sign_in(client, "/reunions/1?mode=lecture")
+            self.assertEqual(back.status_code, 401)
+            self.assertIn("text/html", back.headers["content-type"])
+            self.assertEqual(back.headers["cache-control"], "no-store")
+            self.assertEqual(back.headers["referrer-policy"], "no-referrer")
+            self.assertIn("Reprendre la connexion", back.text)
+            self.assertIn('href="/oidc/login?next=%2Freunions%2F1%3Fmode%3Dlecture"', back.text)
+            for value in (query["state"][0], query["nonce"][0], "c0de"):
+                self.assertNotIn(value, back.text)
+            self.assertNotIn("set-cookie", back.headers)
+            self.assertEqual(client.get("/api/me").status_code, 401)
+            self.keycloak.next_claims = {}
+            _, retry = self._sign_in(client, "/reunions/1?mode=lecture")
+            self.assertEqual(retry.headers["location"], "/reunions/1?mode=lecture")
+            self.assertTrue(client.get("/api/me").is_success)
+
+    def test_denial_and_expiration_stop_on_an_actionable_browser_page(self):
+        with self.client() as client:
+            for params in ({"state": "expired"}, {"error": "access_denied"}, {"error": "external-marker"}):
+                with self.subTest(params=params):
+                    back = client.get("/oidc/callback", params=params, headers={"Accept": "text/html"},
+                                      follow_redirects=False)
+                    self.assertEqual(back.status_code, 401)
+                    self.assertNotIn("location", back.headers)
+                    self.assertIn('href="/oidc/login"', back.text)
+                    self.assertNotIn("external-marker", back.text)
+            self.assertFalse(self.keycloak.requests)
+
     def test_bad_id_tokens_open_no_session(self):
         cases = [dict(nonce="other"), dict(aud="other"), dict(iss="https://other.test"),
                  dict(email_verified=False), dict(azp="other"), dict(exp=int(time.time()) - 1)]
