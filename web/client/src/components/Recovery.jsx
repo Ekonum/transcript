@@ -624,7 +624,7 @@ function resultMessage(vue, source) {
   const original = {
     trashed: 'original à la corbeille du Drive',
     kept: 'original gardé (droits insuffisants pour le retirer)',
-    kept_different: 'original gardé : il diffère de l’enregistrement déjà conservé',
+    kept_different: 'original gardé sur le Drive, la copie n’a pas été confirmée',
     left_in_odoo: source.left?.(vue.linked),
     left_on_mac: 'original laissé sur ton Mac',
   }[vue.original];

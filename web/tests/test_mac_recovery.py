@@ -132,8 +132,7 @@ class MacRecoveryTestCase(unittest.TestCase):
 
     def test_une_reunion_qui_a_sa_video_la_garde(self):
         job_id = self._reunion_deja_transcrite()
-        self.db.ouvrir_envoi_video(job_id, "", 99)
-        self.db.terminer_envoi_video(job_id, "video-mac")
+        self.db.attach_recovered_video(job_id, "video-mac", 99)
         f = fichier("Point Cambon.m4a")
         vue = self.client.post("/api/recovery/mac/attach", json={"file": f, "job_id": job_id}).json()
         self.assertEqual((vue["upload"], vue["video"]), (False, "kept"))
