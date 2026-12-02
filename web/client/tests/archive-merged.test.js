@@ -41,6 +41,9 @@ test('un refus du stockage local est signalé et ne bloque pas la réunion suiva
     globalThis.fetch = async (url, options) => {
       requests.push({ url, ...options });
       if (url === '/api/client-errors') return new Response(null, { status: 204 });
+      if (options.method === 'PUT') {
+        return Response.json({ recu: options.body.size, total: options.body.size, termine: true });
+      }
       return Response.json({ morceau: 1024 });
     };
     const video = new File(['vidéo'], 'réunion.mp4', { type: 'video/mp4' });
