@@ -49,6 +49,7 @@ class FakeBucket:
         self.calls: list[tuple[str, str]] = []
         self.corrupt = False
         self.partial_next = None
+        self.receipt_name = None
 
     def __call__(self, request, timeout=None):
         method, url = request.get_method(), request.full_url
@@ -80,7 +81,7 @@ class FakeBucket:
             data = bytes(session["data"])
             self.objects[session["name"]] = data[:-1] + b"?" if self.corrupt else data
             self.generations[session["name"]] = int(query["upload_id"])
-            return _Response(json.dumps({"name": session["name"], "size": str(len(data)),
+            return _Response(json.dumps({"name": self.receipt_name or session["name"], "size": str(len(data)),
                                          "generation": query["upload_id"]}).encode())
         name = urllib.parse.unquote(parsed.path.rsplit("/o/", 1)[-1])
         if name not in self.objects or ("generation" in query and
@@ -398,6 +399,25 @@ class MigrationTestCase(unittest.TestCase):
             self.assertEqual(migrate(self.db, self.mix, job_ids={job_id}, out=io.StringIO()), (0, 1))
         self.assertEqual(self.db.get_job(job_id)["video_file_id"], "gs:reunions/replaced.mp4")
         self.assertEqual(len(self.bucket.objects), 1)
+        self.assertTrue(self.db.has_archive_copy(job_id))
+
+    def test_final_receipt_for_another_object_never_switches_the_meeting(self):
+        job_id = self._job("d1", 13)
+        self.bucket.receipt_name = "reunions/inattendu"
+        self.assertEqual(migrate(self.db, self.mix, job_ids={job_id}, out=io.StringIO()), (0, 1))
+        self.assertEqual(self.db.get_job(job_id)["video_file_id"], "d1")
+        self.assertTrue(self.db.has_archive_copy(job_id))
+
+    def test_source_changed_at_the_end_is_left_in_drive(self):
+        job_id = self._job("d1", 13)
+        real_copy = self.mix.gcs.copier_depuis
+        def copy_then_change_source(*args, **kwargs):
+            result = real_copy(*args, **kwargs)
+            self.drive.files["d1"] = b"changed media"
+            return result
+        with mock.patch.object(self.mix.gcs, "copier_depuis", copy_then_change_source):
+            self.assertEqual(migrate(self.db, self.mix, job_ids={job_id}, out=io.StringIO()), (0, 1))
+        self.assertEqual(self.db.get_job(job_id)["video_file_id"], "d1")
         self.assertTrue(self.db.has_archive_copy(job_id))
 
     def test_retry_after_commit_response_lost_reuses_the_existing_cloud_object(self):

@@ -513,8 +513,10 @@ class GcsStockage(_ClientGoogle):
         fichier_id = receipt.file_id
         if not fichier_id or receipt.offset != total or empreinte.hexdigest() != attendu:
             raise StockageIndisponible("La copie ne correspond pas à l'original.")
-        recu = self.metadonnees(fichier_id)
-        if (str(recu.get("size")) != str(total)
+        # Independently resolve the intended object; the final receipt must name
+        # that exact object generation as well as confirm the bytes.
+        recu = self.metadonnees(PREFIXE_GCS + object_name)
+        if (recu["id"] != fichier_id or str(recu.get("size")) != str(total)
                 or recu.get("md5Checksum") != empreinte.hexdigest()):
             raise StockageIndisponible("Cloud Storage n'a pas reçu le même fichier.")
         return {"id": fichier_id, "size": total, "md5Checksum": attendu or empreinte.hexdigest()}
