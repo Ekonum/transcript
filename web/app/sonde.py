@@ -139,6 +139,7 @@ def identifier(
     model_id: str = MODELE_SONDE,
     langue: str = "français",
     opener: Callable[..., Any] | None = None,
+    structured: Callable[[str, str, dict], tuple[dict, CloudUsage]] | None = None,
 ) -> Indices:
     """Écoute la fenêtre et rend les indices. Lève en cas d'échec —
     l'appelant décide si la sonde est bloquante (elle ne l'est pas)."""
@@ -150,7 +151,8 @@ def identifier(
             context=CloudPromptContext(language="fr" if langue == "français" else "",
                                        chunk_duration_seconds=seconds),
         )
-        data, usage = OpenAITextClient(api_key, opener=opener).structured(
+        analyze = structured or OpenAITextClient(api_key, opener=opener).structured
+        data, usage = analyze(
             PROMPT.format(langue=langue) + "\nAnalyse le relevé de l’extrait ci-dessous.",
             " ".join(s["text"] for s in raw.segments), SCHEMA,
         )

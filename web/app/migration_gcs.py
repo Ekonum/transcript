@@ -62,7 +62,8 @@ def migrate(db: Database, storage: StockageMixte, *, job_ids: set[int], out=sys.
             previous = db.video_migration(job_id, drive_id)
             if previous and previous["md5"] != meta["md5Checksum"]:
                 raise StockageIndisponible("L’original conservé a changé depuis le pilote.")
-            if not db.prepare_archive_copy(job, object_name):
+            location = storage.gcs.object_location(object_name)
+            if not db.prepare_archive_copy(job, location):
                 raise StockageIndisponible("La réunion a changé pendant la vérification.")
             if previous:
                 target = storage.gcs.metadonnees(previous["gcs_id"])
@@ -70,11 +71,11 @@ def migrate(db: Database, storage: StockageMixte, *, job_ids: set[int], out=sys.
                         or str(target.get("size")) != str(job["video_bytes"])):
                     raise StockageIndisponible("La copie conservée demande une vérification.")
             else:
-                target = storage.gcs.copier_depuis(storage.drive, drive_id, object_name, metadata=meta)
+                target = storage.gcs.copier_depuis(storage.drive, drive_id, job_id, metadata=meta)
             latest = storage.drive.managed_video_metadata(drive_id, job["video_bytes"], shared_drive)
             if latest["md5Checksum"] != meta["md5Checksum"]:
                 raise StockageIndisponible("L’original Drive a changé pendant la copie.")
-            if db.basculer_video(job_id, drive_id, target["id"], job["video_bytes"], meta["md5Checksum"], object_name):
+            if db.basculer_video(job_id, drive_id, target["id"], job["video_bytes"], meta["md5Checksum"], location):
                 moved += 1
             else:
                 print(f"Réunion {job_id} modifiée pendant la copie.", file=out)
@@ -96,7 +97,7 @@ def restore(db: Database, drive: DriveStockage, *, job_ids: set[int], out=sys.st
             continue
         file_id = str(job["video_file_id"] or "")
         migration = db.video_migration(job_id, file_id)
-        if not migration or migration["drive_deleted_at"] or migration["size_bytes"] != job["video_bytes"]:
+        if not migration or migration["drive_deleted_at"] or migration["size_bytes"] != job["video_stored_bytes"]:
             failed += 1
             continue
         try:

@@ -14,6 +14,8 @@ import threading
 import jwt
 from jwt import PyJWKClient
 
+from .secrets import USER_AGENT
+
 _CERTS_PATH = "/cdn-cgi/access/certs"
 
 
@@ -74,12 +76,14 @@ class KeycloakVerifier:
     """
 
     def __init__(self, issuer: str, audience: str, authorized_party: str,
-                 jwks_url: str = '', *, jwk_client=None):
+                 jwks_url: str = '', *, jwk_client=None,
+                 required_app_scope: str | None = None):
         from urllib.parse import urlsplit
 
         self.issuer = issuer.strip()
         self.audience = audience.strip()
         self.authorized_party = authorized_party.strip()
+        self.required_app_scope = required_app_scope
         self.jwks_url = jwks_url.strip() or self.issuer.rstrip('/') + '/protocol/openid-connect/certs'
         for url in (self.issuer, self.jwks_url):
             parsed = urlsplit(url)
@@ -112,6 +116,13 @@ class KeycloakVerifier:
             if (claims.get('azp') != self.authorized_party or claims.get('typ') != 'Bearer'
                 or claims.get('email_verified') is not True):
                 raise ValueError('Claims non admissibles.')
+            if self.required_app_scope is not None:
+                scope = claims.get('scope')
+                if not isinstance(scope, str):
+                    raise ValueError('Scope applicative absente.')
+                app_scopes = {name for name in scope.split() if name.startswith('app-')}
+                if app_scopes != {self.required_app_scope}:
+                    raise ValueError('Scope applicative non admissible.')
             return VerifiedKeycloakIdentity(self.issuer, claims.get('sub'), claims.get('email'))
         except Exception as exc:
             # Ni jeton brut ni valeurs de claims dans l'erreur ou les journaux.
@@ -131,7 +142,10 @@ class _PinnedJWKClient(PyJWKClient):
 
         data = None
         try:
-            request = Request(self.uri, headers={'Accept': 'application/json'})
+            # Identify the HTTP client to the edge, as in the Keycloak token exchange.
+            request = Request(
+                self.uri, headers={'Accept': 'application/json', 'User-Agent': USER_AGENT},
+            )
             with build_opener(NoRedirect()).open(request, timeout=self.timeout) as response:
                 body = response.read(262145)
                 if len(body) > 262144:

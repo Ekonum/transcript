@@ -22,7 +22,7 @@ from app import stockage as module
 from app.db import Database
 from app.migration_gcs import main, migrate, preview, restore
 from app.stockage import (
-    VERSIONED_GCS, DriveStockage, GcsStockage, Plage, StockageIndisponible, StockageMixte,
+    BUCKET_GCS, DriveStockage, GcsStockage, Plage, StockageIndisponible, StockageMixte,
 )
 
 
@@ -48,6 +48,8 @@ class FakeBucket:
         self.sessions: dict[str, dict] = {}
         self.calls: list[tuple[str, str]] = []
         self.corrupt = False
+        self.partial_next = None
+        self.receipt_name = None
 
     def __call__(self, request, timeout=None):
         method, url = request.get_method(), request.full_url
@@ -67,15 +69,19 @@ class FakeBucket:
         if method == "PUT":
             assert "authorization" not in headers  # the session carries it
             session = self.sessions[query["upload_id"]]
-            first = int(headers["content-range"].split(" ")[1].split("-")[0])
-            assert first == len(session["data"]), "piece out of order"
-            session["data"].extend(request.data)
+            if not headers["content-range"].startswith("bytes */"):
+                first = int(headers["content-range"].split(" ")[1].split("-")[0])
+                assert first == len(session["data"]), "piece out of order"
+                session["data"].extend(request.data[:self.partial_next])
+                self.partial_next = None
             if len(session["data"]) < session["total"]:
-                raise urllib.error.HTTPError(url, 308, "Resume", {}, io.BytesIO(b""))
+                received = len(session["data"])
+                ranges = {"Range": f"bytes=0-{received - 1}"} if received else {}
+                raise urllib.error.HTTPError(url, 308, "Resume", ranges, io.BytesIO())
             data = bytes(session["data"])
             self.objects[session["name"]] = data[:-1] + b"?" if self.corrupt else data
             self.generations[session["name"]] = int(query["upload_id"])
-            return _Response(json.dumps({"name": session["name"], "size": str(len(data)),
+            return _Response(json.dumps({"name": self.receipt_name or session["name"], "size": str(len(data)),
                                          "generation": query["upload_id"]}).encode())
         name = urllib.parse.unquote(parsed.path.rsplit("/o/", 1)[-1])
         if name not in self.objects or ("generation" in query and
@@ -149,18 +155,22 @@ class GcsStockageTestCase(unittest.TestCase):
         self.bucket = FakeBucket()
         self.gcs = _gcs(self.bucket)
 
+    def _start_pilot_upload(self, size, content=b"fixture"):
+        name = self.gcs.migration_object(7, "drive-file", hashlib.md5(content).hexdigest())
+        return self.gcs._open_upload(name, size, "video/mp4")
+
     def test_resumable_upload_gives_a_gs_id(self):
-        session = self.gcs.ouvrir_envoi("transcript-7.mp4", 10, "video/mp4")
+        session = self._start_pilot_upload(10)
         self.assertIsNone(self.gcs.envoyer_morceau(session, 0, b"01234", 10))
         file_id = self.gcs.envoyer_morceau(session, 5, b"56789", 10)
-        self.assertTrue(file_id.startswith(VERSIONED_GCS + "1:reunions/"))
-        self.assertTrue(file_id.endswith("-transcript-7.mp4"))
-        self.assertEqual(self.bucket.objects[file_id.split(":", 2)[2]], b"0123456789")
+        self.assertTrue(file_id.startswith(BUCKET_GCS + "ekonum-transcript:1:reunions/"))
+        self.assertIn("/pilote/7/", file_id)
+        self.assertEqual(self.bucket.objects[file_id.split(":", 3)[3]], b"0123456789")
 
-    def test_two_uploads_of_the_same_name_do_not_overwrite(self):
+    def test_two_versions_of_the_same_drive_file_do_not_overwrite(self):
         ids = []
         for content in (b"old", b"new"):
-            session = self.gcs.ouvrir_envoi("transcript-7.mp4", 3)
+            session = self._start_pilot_upload(3, content)
             ids.append(self.gcs.envoyer_morceau(session, 0, content, 3))
         self.assertNotEqual(ids[0], ids[1])
         self.assertEqual(b"".join(self.gcs.lire(ids[0]).flux), b"old")
@@ -174,12 +184,12 @@ class GcsStockageTestCase(unittest.TestCase):
         self.assertIn("/o/reunions%2Fa%20b.mp4", self.bucket.calls[-1][1])
         meta = self.gcs.metadonnees("gs:reunions/a b.mp4")
         self.assertEqual(meta["md5Checksum"], hashlib.md5(b"0123456789").hexdigest())
-        self.assertEqual(meta["id"], "gsv:1:reunions/a b.mp4")
+        self.assertEqual(meta["id"], "gsb:ekonum-transcript:1:reunions/a b.mp4")
 
     def test_reference_never_reads_a_newer_generation(self):
-        session = self.gcs.ouvrir_envoi("v.mp4", 3)
+        session = self._start_pilot_upload(3)
         file_id = self.gcs.envoyer_morceau(session, 0, b"old", 3)
-        name = file_id.split(":", 2)[2]
+        name = file_id.split(":", 3)[3]
         self.bucket.generations[name] += 1
         self.bucket.objects[name] = b"new"
         with self.assertRaises(StockageIndisponible):
@@ -188,6 +198,47 @@ class GcsStockageTestCase(unittest.TestCase):
         args = urllib.parse.parse_qs(urllib.parse.urlsplit(read_url).query)
         self.assertEqual(args, {"generation": ["1"], "alt": ["media"]})
 
+    def test_mixed_session_probe_recovers_exact_offset_and_versioned_receipt(self):
+        mix = StockageMixte(self.gcs, FakeDrive({}))
+        session = self._start_pilot_upload(12)
+        self.assertEqual(mix.upload_progress(session, 12), module.UploadProgress(0))
+        self.bucket.partial_next = 3
+        self.assertEqual(mix.upload_chunk(session, 0, b"abcdefgh", 12), module.UploadProgress(3))
+        self.assertEqual(mix.upload_progress(session, 12), module.UploadProgress(3))
+        final = mix.upload_chunk(session, 3, b"defghijkl", 12)
+        self.assertTrue(final.file_id.startswith(BUCKET_GCS))
+        self.assertEqual(mix.upload_progress(session, 12), final)
+        self.assertEqual(b"".join(mix.lire(final.file_id).flux), b"abcdefghijkl")
+
+    def test_streaming_migration_keeps_a_partial_chunk_tail(self):
+        original = b"abcdefghijklmnopqrstuvwxyz"
+        drive = FakeDrive({"d1": original})
+        self.bucket.partial_next = 3
+        with mock.patch.object(module, "MORCEAU", 8):
+            obj = self.gcs.copier_depuis(drive, "d1", 1, metadata=drive.metadonnees("d1"))
+        self.assertEqual(b"".join(self.gcs.lire(obj["id"]).flux), original)
+
+    def test_scoped_pointer_cannot_be_read_in_another_bucket(self):
+        session = self._start_pilot_upload(3)
+        file_id = self.gcs.envoyer_morceau(session, 0, b"abc", 3)
+        other_transport = mock.Mock()
+        other = GcsStockage(lambda: "unused", "another-bucket", opener=other_transport)
+        with self.assertRaisesRegex(StockageIndisponible, "autre bucket"):
+            other.lire(file_id)
+        other_transport.assert_not_called()
+        old_id = "gsv:" + file_id.split(":", 2)[2]
+        self.assertEqual(b"".join(self.gcs.lire(old_id).flux), b"abc")
+
+    def test_audio_and_arbitrary_object_names_are_rejected_before_cloud_access(self):
+        drive = FakeDrive({"f1": b"audio"})
+        meta = {**drive.metadonnees("f1"), "mimeType": "audio/mp4"}
+        with self.assertRaises(module.ArchiveExcluded):
+            self.gcs.copier_depuis(drive, "f1", 1, metadata=meta)
+        with self.assertRaises(StockageIndisponible):
+            self.gcs._open_upload("unrelated-object", 4, "video/mp4")
+        self.assertEqual(self.bucket.calls, [])
+        self.assertEqual(drive.downloaded, [])
+
     def test_refuses_a_drive_id(self):
         with self.assertRaises(StockageIndisponible):
             self.gcs.lire("1AbCdEfDriveId")
@@ -195,15 +246,15 @@ class GcsStockageTestCase(unittest.TestCase):
     def test_copy_from_drive_streams_and_verifies(self):
         drive = FakeDrive({"d1": b"x" * 23})
         with mock.patch.object(module, "MORCEAU", 8):
-            copy = self.gcs.copier_depuis(drive, "d1", "reunions/pilote/1/test", metadata=drive.metadonnees("d1"))
+            copy = self.gcs.copier_depuis(drive, "d1", 1, metadata=drive.metadonnees("d1"))
         self.assertEqual(int(copy["size"]), 23)
-        self.assertEqual(self.bucket.objects[copy["id"].split(":", 2)[2]], b"x" * 23)
+        self.assertEqual(self.bucket.objects[copy["id"].split(":", 3)[3]], b"x" * 23)
 
     def test_copy_mismatch_refuses_to_link_or_delete_the_object(self):
         drive = FakeDrive({"d1": b"abcdefgh"})
         self.bucket.corrupt = True
         with self.assertRaises(StockageIndisponible):
-            self.gcs.copier_depuis(drive, "d1", "reunions/pilote/1/test", metadata=drive.metadonnees("d1"))
+            self.gcs.copier_depuis(drive, "d1", 1, metadata=drive.metadonnees("d1"))
         self.assertEqual(len(self.bucket.objects), 1)
         self.assertNotIn("DELETE", {method for method, _ in self.bucket.calls})
 
@@ -286,6 +337,59 @@ class StockageDepuisTestCase(unittest.TestCase):
                 with self.assertRaisesRegex(StockageIndisponible, "distinct"):
                     module.stockage_depuis(config)
 
+    def test_federated_tokens_are_presented_only_to_their_own_storage_service(self):
+        import jwt
+        from app.identite import STS_URL, cle_privee
+
+        with tempfile.TemporaryDirectory() as state:
+            config = self._config(gcs_bucket="test-bucket", gcp_cle=Path(state) / "fixture-signing-key.pem")
+            mix = module.stockage_depuis(config)
+            principals = []
+            def fake_google(request, timeout=None):
+                url = urllib.parse.urlsplit(request.full_url)
+                if request.full_url == STS_URL:
+                    token_exchange = urllib.parse.parse_qs(request.data.decode())
+                    audience = "//iam.googleapis.com/" + config.gcp_fournisseur
+                    claims = jwt.decode(token_exchange["subject_token"][0], cle_privee(config.gcp_cle).public_key(),
+                                        algorithms=["RS256"], audience=audience, issuer=config.public_url)
+                    self.assertEqual(claims["sub"], "transcript")
+                    self.assertEqual(token_exchange["audience"], [audience])
+                    return _Response(b'{"access_token":"federated-fixture"}')
+                if url.hostname == "iamcredentials.googleapis.com":
+                    self.assertEqual(request.get_header("Authorization"), "Bearer federated-fixture")
+                    account = urllib.parse.unquote(url.path).split("/serviceAccounts/")[1].split(":")[0]
+                    self.assertIn(account, (config.gcp_compte, config.gcs_service_account))
+                    archive = account == config.gcs_service_account
+                    self.assertEqual(json.loads(request.data)["scope"], [module.PORTEE_GCS if archive else module.PORTEE])
+                    principals.append(account)
+                    return _Response(json.dumps({"accessToken": "archive-fixture" if archive else "drive-fixture"}).encode())
+                expected = {"www.googleapis.com": "drive-fixture", "storage.googleapis.com": "archive-fixture"}
+                self.assertIn(url.hostname, expected)
+                self.assertEqual(request.get_header("Authorization"), "Bearer " + expected[url.hostname])
+                return _Response(b"x")
+            with mock.patch("urllib.request.urlopen", side_effect=fake_google):
+                self.assertEqual(b"".join(mix.lire("drive-fixture-file").flux), b"x")
+                self.assertEqual(b"".join(mix.lire("gsb:test-bucket:1:reunions/test").flux), b"x")
+            self.assertEqual(principals, [config.gcp_compte, config.gcs_service_account])
+
+    def test_drive_removal_distinguishes_refusal_absence_and_a_lost_receipt(self):
+        for status in (403, 404, 408, 503, None):
+            with self.subTest(status=status):
+                def refused(request, timeout=None):
+                    if status is None:
+                        raise TimeoutError("fixture")
+                    raise urllib.error.HTTPError(request.full_url, status, "fixture", {}, io.BytesIO())
+                storage = DriveStockage(lambda: "fixture", "folder", opener=refused)
+                if status == 404:
+                    storage.supprimer("f1")
+                elif status == 403:
+                    with self.assertRaises(StockageIndisponible) as caught:
+                        storage.supprimer("f1")
+                    self.assertNotIsInstance(caught.exception, module.PurgeOutcomeUnknown)
+                else:
+                    with self.assertRaises(module.PurgeOutcomeUnknown):
+                        storage.supprimer("f1")
+
     def test_invalid_archive_configuration_keeps_drive_and_never_uses_it_for_cloud_ids(self):
         config = self._config(gcs_bucket="test-bucket", gcs_service_account="")
         with self.assertLogs("ekovideo.web", level="ERROR"):
@@ -333,8 +437,7 @@ class MigrationTestCase(unittest.TestCase):
     def _job(self, video_id: str, size: int) -> int:
         job_id = self.db.create_job(owner_id=self.owner, filename="Réunion.mp4", duration_seconds=60,
                                     model="", language="fr", context={}, chunks=[])
-        self.db.ouvrir_envoi_video(job_id, "", size)
-        self.db.terminer_envoi_video(job_id, video_id)
+        self.assertTrue(self.db.attach_recovered_video(job_id, video_id, size))
         return job_id
 
     def test_moves_each_drive_video_once_and_keeps_the_original(self):
@@ -343,8 +446,8 @@ class MigrationTestCase(unittest.TestCase):
         self.assertEqual(migrate(self.db, self.mix, job_ids={first, second}, out=out), (2, 0))
         for job_id, content in ((first, b"first meeting"), (second, b"second meeting")):
             video = self.db.get_job(job_id)["video_file_id"]
-            self.assertTrue(video.startswith(VERSIONED_GCS))
-            self.assertEqual(self.bucket.objects[video.split(":", 2)[2]], content)
+            self.assertTrue(video.startswith(BUCKET_GCS))
+            self.assertEqual(self.bucket.objects[video.split(":", 3)[3]], content)
         self.assertEqual(self.db.videos_a_migrer(), [])
         self.assertEqual(self.drive.deleted, [])  # the pilot keeps both originals
         self.assertNotIn("meeting", out.getvalue())  # sizes and ids only
@@ -355,13 +458,34 @@ class MigrationTestCase(unittest.TestCase):
 
         def copy_while_replaced(*args, **kwargs):
             result = real_copy(*args, **kwargs)
-            self.db.terminer_envoi_video(job_id, "gs:reunions/replaced.mp4")
+            self.db.ouvrir_envoi_video(job_id, "replacement", 4)
+            self.assertTrue(self.db.record_upload_receipt(job_id, "replacement", 0, 4, "gs:reunions/replaced.mp4"))
             return result
 
         with mock.patch.object(self.mix.gcs, "copier_depuis", copy_while_replaced):
             self.assertEqual(migrate(self.db, self.mix, job_ids={job_id}, out=io.StringIO()), (0, 1))
         self.assertEqual(self.db.get_job(job_id)["video_file_id"], "gs:reunions/replaced.mp4")
         self.assertEqual(len(self.bucket.objects), 1)
+        self.assertTrue(self.db.has_archive_copy(job_id))
+        self.assertTrue(self.db.media_in_use("d1"))
+
+    def test_final_receipt_for_another_object_never_switches_the_meeting(self):
+        job_id = self._job("d1", 13)
+        self.bucket.receipt_name = "reunions/inattendu"
+        self.assertEqual(migrate(self.db, self.mix, job_ids={job_id}, out=io.StringIO()), (0, 1))
+        self.assertEqual(self.db.get_job(job_id)["video_file_id"], "d1")
+        self.assertTrue(self.db.has_archive_copy(job_id))
+
+    def test_source_changed_at_the_end_is_left_in_drive(self):
+        job_id = self._job("d1", 13)
+        real_copy = self.mix.gcs.copier_depuis
+        def copy_then_change_source(*args, **kwargs):
+            result = real_copy(*args, **kwargs)
+            self.drive.files["d1"] = b"changed media"
+            return result
+        with mock.patch.object(self.mix.gcs, "copier_depuis", copy_then_change_source):
+            self.assertEqual(migrate(self.db, self.mix, job_ids={job_id}, out=io.StringIO()), (0, 1))
+        self.assertEqual(self.db.get_job(job_id)["video_file_id"], "d1")
         self.assertTrue(self.db.has_archive_copy(job_id))
 
     def test_retry_after_commit_response_lost_reuses_the_existing_cloud_object(self):
@@ -438,6 +562,87 @@ class MigrationTestCase(unittest.TestCase):
         self.assertNotIn("DELETE", {method for method, _ in self.bucket.calls})
         self.assertEqual(self.drive.deleted, [])
 
+    def test_replacing_a_pilot_and_purging_a_shared_reference_keep_its_drive_original(self):
+        from fastapi.testclient import TestClient
+        from app.main import create_app
+        from tests.test_api import _settings
+
+        pilot, other = self._job("d1", 13), self._job("d1", 13)
+        self.assertEqual(migrate(self.db, self.mix, job_ids={pilot}, out=io.StringIO()), (1, 0))
+        app = create_app(_settings(self.db.path.parent), database=self.db, stockage_factory=lambda: self.mix)
+        with TestClient(app) as client:
+            self.db.jeter_job(other)
+            self.assertEqual(client.delete(f"/api/jobs/{other}/permanent").status_code, 204)
+            self.assertIsNone(self.db.get_job(other))
+            self.assertEqual(restore(self.db, self.drive, job_ids={pilot}, out=io.StringIO()), (1, 0))
+            url = f"/api/jobs/{pilot}/video"
+            upload = client.post(url, json={"taille": 4, "remplacer": True})
+            self.assertEqual(upload.status_code, 200)
+            receipt = module.UploadProgress(4, "new-drive-media")
+            with mock.patch.object(self.mix, "upload_chunk", return_value=receipt):
+                response = client.put(url, params={"debut": 0}, content=b"test",
+                                      headers={"X-Archive-Upload": upload.json()["upload_id"]})
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(self.db.get_job(pilot)["video_file_id"], "new-drive-media")
+        self.assertEqual(self.drive.files["d1"], b"first meeting")
+        self.assertEqual(self.drive.deleted, [])
+        self.assertEqual(len(self.bucket.objects), 1)
+
+    def test_a_purge_reservation_serializes_restore_upload_and_migration(self):
+        from fastapi.testclient import TestClient
+        from app.main import create_app
+        from tests.test_api import _settings
+
+        job = self._job("d1", 13)
+        self.db.jeter_job(job)
+        stale_candidate = {"id": job, "video_file_id": "d1", "video_bytes": 13}
+        app = create_app(_settings(self.db.path.parent), database=self.db, stockage_factory=lambda: self.mix)
+        with TestClient(app) as client:
+            delete_media = self.drive.supprimer
+
+            def intercept(file_id):
+                self.assertEqual(client.post(f"/api/jobs/{job}/restore").status_code, 409)
+                self.assertEqual(client.delete(f"/api/jobs/{job}/permanent").status_code, 409)
+                self.assertEqual(migrate(self.db, self.mix, job_ids={job}, out=io.StringIO()), (0, 1))
+                self.assertFalse(self.db.prepare_archive_copy(stale_candidate, "gs://test/rejected"))
+                self.assertEqual(client.post(f"/api/jobs/{job}/video",
+                                             json={"taille": 4, "remplacer": True}).status_code, 409)
+                delete_media(file_id)
+
+            with mock.patch.object(self.drive, "supprimer", side_effect=intercept):
+                self.assertEqual(client.delete(f"/api/jobs/{job}/permanent").status_code, 204)
+        self.assertIsNone(self.db.get_job(job))
+        self.assertFalse(self.db.has_archive_copy(job))
+        self.assertEqual(self.bucket.objects, {})
+
+    def test_confirmed_refusal_releases_purge_but_an_unknown_outcome_requires_confirmation(self):
+        from fastapi.testclient import TestClient
+        from app.db import TrashPurgeConflict
+        from app.main import create_app
+        from tests.test_api import _settings
+
+        job = self._job("d1", 13)
+        self.db.jeter_job(job)
+        url = f"/api/jobs/{job}"
+        app = create_app(_settings(self.db.path.parent), database=self.db, stockage_factory=lambda: self.mix)
+        with TestClient(app) as client:
+            denied = StockageIndisponible("Le stockage a refusé la suppression.")
+            with mock.patch.object(self.drive, "supprimer", side_effect=denied):
+                self.assertEqual(client.delete(url + "/permanent").status_code, 502)
+                self.assertEqual(client.post(url + "/restore").status_code, 200)
+                self.assertEqual(client.delete(url + "/permanent").status_code, 409)
+            self.db.jeter_job(job)
+            with mock.patch.object(self.drive, "supprimer", side_effect=module.PurgeOutcomeUnknown("coupure")):
+                self.assertEqual(client.delete(url + "/permanent").status_code, 502)
+            reopened = Database(self.db.path)
+            with self.assertRaises(TrashPurgeConflict):
+                reopened.restaurer_job(job)
+            with mock.patch.object(self.drive, "supprimer", side_effect=denied):
+                self.assertEqual(client.delete(url + "/permanent").status_code, 502)
+                self.assertEqual(client.post(url + "/restore").status_code, 409)
+            self.assertEqual(client.delete(url + "/permanent").status_code, 204)
+        self.assertIsNone(self.db.get_job(job))
+
     def test_only_the_selected_managed_video_is_copied(self):
         selected, other = self._job("d1", 13), self._job("d2", 14)
         self.assertEqual(migrate(self.db, self.mix, job_ids={selected}, out=io.StringIO()), (1, 0))
@@ -478,7 +683,7 @@ class MigrationTestCase(unittest.TestCase):
         self.assertEqual(len(self.bucket.objects), 1)
         with self.db.connect() as conn:
             attempt = conn.execute("SELECT object_name FROM storage_archive_attempts WHERE job_id = ?", (job_id,)).fetchone()
-        self.assertIn(attempt["object_name"], self.bucket.objects)
+        self.assertEqual(attempt["object_name"], "gs://ekonum-transcript/" + next(iter(self.bucket.objects)))
 
     def test_preview_reads_only_metadata_and_counts_verified_objects(self):
         self._job("d1", 13)
@@ -492,6 +697,31 @@ class MigrationTestCase(unittest.TestCase):
         with mock.patch.object(self.drive, "metadonnees", side_effect=StockageIndisponible("quota")):
             with self.assertRaisesRegex(StockageIndisponible, "quota"):
                 preview(self.db, self.drive)
+
+    def test_missing_drive_metadata_is_excluded_but_quota_interrupts_the_preview(self):
+        self._job("d1", 13)
+        folder = {"id": "shared-folder", "mimeType": "application/vnd.google-apps.folder",
+                  "driveId": "shared-drive", "trashed": False}
+        for status in [404, 410, 429]:
+            requested = []
+            def read_metadata(request, timeout=None):
+                uri = urllib.parse.urlsplit(request.full_url)
+                fields = urllib.parse.parse_qs(uri.query).get("fields", [""])[0].split(",")
+                self.assertEqual(request.method, "GET")
+                self.assertEqual(uri.hostname, "www.googleapis.com")
+                self.assertEqual(set(fields), {"id", "size", "mimeType", "md5Checksum", "parents", "driveId", "trashed"})
+                requested.append(uri.path.rsplit("/", 1)[-1])
+                if requested[-1] == "shared-folder":
+                    return _Response(json.dumps(folder).encode())
+                raise urllib.error.HTTPError(request.full_url, status, "fixture", {}, io.BytesIO())
+            drive = DriveStockage(lambda: "fixture", "shared-folder", opener=read_metadata)
+            with self.subTest(status=status):
+                if status == 429:
+                    with self.assertRaises(StockageIndisponible):
+                        preview(self.db, drive)
+                else:
+                    self.assertEqual(preview(self.db, drive), (1, 0, 0))
+                self.assertEqual(requested, ["shared-folder", "d1"])
 
     def test_inventory_connection_cannot_write_or_initialize_a_database(self):
         import sqlite3

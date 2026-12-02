@@ -39,6 +39,7 @@ function versChampLocal(date) {
 const DEBIT_A_COMPRESSER = 1_000_000;
 export function Nouveau({ surTermine, surBibliotheque }) {
   const [fichier, setFichier] = useState(null);
+  const lastAttemptedFile = useRef(null);
   const loadingFile = useRef(null);
   const [secondes, setSecondes] = useState(0);
   const [lecture, setLecture] = useState('');
@@ -288,6 +289,7 @@ export function Nouveau({ surTermine, surBibliotheque }) {
   }
 
   const enCours = pipeline.etat === 'traitement' || pipeline.etat === 'creation';
+  const isRetry = fichier && lastAttemptedFile.current === fichier && pipeline.erreur;
 
   /** Verse dans le formulaire ce qu'Odoo vient d'apprendre.
    *
@@ -672,6 +674,7 @@ export function Nouveau({ surTermine, surBibliotheque }) {
                 compression.compresser(fichier, borne);
               }
               if (mode === 'compresser') return;
+              lastAttemptedFile.current = fichier;
               pipeline.lancer({
                 meetingDate: dateReunion ? new Date(dateReunion).toISOString() : null,
                 fichier,
@@ -702,7 +705,7 @@ export function Nouveau({ surTermine, surBibliotheque }) {
                 ? 'Compresser'
                 : mode === 'les-deux'
                   ? 'Compresser et transcrire'
-                  : 'Lancer la transcription'}
+                  : isRetry ? 'Relancer la transcription' : 'Lancer la transcription'}
           </Bouton>
           {pipeline.estimation !== null ? (
             <span className="text-ekn-sm text-ekn-text/60">

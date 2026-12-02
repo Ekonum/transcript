@@ -31,9 +31,9 @@ La contrainte `iam.disableServiceAccountKeyCreation` reste en place : aucune cl�
 
 Sans l'une des trois, la fonction disparaît de l'interface — rien ne casse.
 
-## Refaire, ou faire tourner la clé
+## Reconfigurer le Drive partagé ou renouveler sa clé
 
-Tout le côté Google tient dans `bin/provisionner_gcp.sh`, idempotent :
+Le script historique `bin/provisionner_gcp.sh` configure le Drive partagé. La demande de bucket et de droits Cloud Storage passe par le Portail.
 
 ```bash
 gcloud auth login --enable-gdrive-access --force          # un humain, une fois
@@ -78,7 +78,7 @@ La qualification par métadonnées ne permet pas de décider qu’une réunion e
 python -m web.app.migration_gcs --apply --job "$JOB_ID"
 ```
 
-Le serveur enregistre le nom d’objet prévu avant de copier. Il vérifie la taille et l’empreinte des octets reçus par Cloud Storage. Un nouvel essai peut réutiliser la même copie vérifiée après une réponse perdue. Seule la génération précise de l’objet est rattachée à la réunion. Une modification concurrente, une mise en corbeille ou un remplacement en cours conserve la référence choisie par l’utilisateur.
+Le serveur enregistre le bucket et le nom d’objet prévus avant de copier. Il vérifie la taille et l’empreinte des octets reçus par Cloud Storage. Un nouvel essai peut réutiliser la même copie vérifiée après une réponse perdue. La référence de la réunion désigne le bucket et la génération précise de l’objet. Une configuration pointant vers un autre bucket ne peut pas servir un fichier homonyme. Une modification concurrente, une mise en corbeille ou un remplacement en cours conserve la référence choisie par l’utilisateur.
 
 Vérifier sur chaque réunion la lecture par plage, le déplacement dans le lecteur et la fiche Odoo avec sa note. Les fichiers d’origine d’un Drive personnel ou tiers restent en dehors du lot.
 
@@ -92,4 +92,6 @@ Le retour fonctionne même si le bucket est indisponible. Il vérifie le dossier
 
 ### Conservation et retrait
 
-Le pilote conserve les deux copies et ne dispose d’aucune commande de purge. Les opérations inachevées ou sans rattachement restent identifiables dans `storage_archive_attempts`. Les générations rattachées, les originaux Drive et la date de retour figurent dans `storage_migrations`. Même avec une lecture de nouveau assurée par Drive, la suppression définitive attend le retrait des copies pilotes par le responsable de conservation. La réunion reste visible en corbeille avec le motif. Le déploiement général attend le circuit de retrait, sa preuve et son rapprochement avec ces deux journaux.
+Le pilote conserve les deux copies et ne dispose d’aucune commande de purge. Les opérations inachevées ou sans rattachement restent identifiables dans `storage_archive_attempts`. Les générations rattachées, les originaux Drive et la date de retour figurent dans `storage_migrations`. Même avec une lecture de nouveau assurée par Drive, la suppression définitive attend le retrait des copies pilotes par le responsable de conservation. La réunion reste visible en corbeille avec le motif. Un remplacement, la suppression d’une autre réunion partageant le fichier et la récupération d’un enregistrement Drive conservent aussi les originaux référencés. Le déploiement général attend le circuit de retrait, sa preuve et son rapprochement avec ces deux journaux.
+
+La suppression définitive réserve la réunion en corbeille avant de contacter Drive. Pendant cette opération, une restauration, un nouvel envoi ou une tentative de copie pilote sont refusés. Un premier refus explicite de Drive libère la réunion. Si la réponse se perd, la réservation survit au redémarrage. Relancer la suppression confirme l’état du fichier et termine l’opération.

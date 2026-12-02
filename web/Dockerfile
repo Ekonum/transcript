@@ -41,7 +41,7 @@ RUN pip install --no-cache-dir -r web/requirements.txt
 # odoo_client.py sont en stdlib pur et sont repris tels quels, sans copie
 # divergente. C'est toute la raison d'être du dépôt unique pendant la
 # phase de parité.
-COPY cloud_transcription.py odoo_client.py ./
+COPY cloud_http.py cloud_transcription.py odoo_client.py ./
 COPY web/app ./web/app
 # Les outils d'opérateur : fabrication d'un jeton d'amorçage, reprise de la
 # bibliothèque macOS. Ils n'ont d'intérêt que lancés *dans* le conteneur,

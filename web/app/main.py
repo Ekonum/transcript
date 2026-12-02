@@ -22,11 +22,16 @@ import secrets
 import html
 import logging
 import os
+import sqlite3
 import time
 import unicodedata
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from functools import cache
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Literal
+from urllib.parse import urlencode
 
 from fastapi import Depends, FastAPI, HTTPException, Request, status
 from fastapi import Response
@@ -61,18 +66,20 @@ from .oidc import OidcLogin, pkce_pair, safe_next
 from .mobile import register_mobile_routes
 from .user_identity import IdentityConflict
 from .chatter import ChatterError, composer
+from .client_diagnostics import browser_family, error_summary
 from .coffre import Coffre, CoffreIndisponible
 from . import dashboard
-from .db import Database
+from .db import Database, PilotRetentionRequired, TrashPurgeConflict
 from .fx import EuroRate
 from .odoo import OdooGateway, OdooUnavailable
-from .secrets import BrokerAuth, GeminiKey, SecretError
+from .secrets import BrokerAuth, GeminiGrantKey, GeminiKey, SecretError
 from .recovery import register_recovery_routes
 from .stockage import (
-    MORCEAU, ArchiveRetentionPending, StockageIndisponible, stockage_depuis,
+    MORCEAU, ArchiveRetentionPending, PurgeOutcomeUnknown, StockageIndisponible, UploadProgress, stockage_depuis,
 )
 from .enqueteur import MODELE_ENQUETE, Conclusion, enqueter, enqueter_confirme
 from .sonde import FENETRE_SECONDES, identifier
+from .openai_context import SolContextConnection
 from .openai_text import CONTEXT_AUDIO_MODEL, DIARIZE_MODEL, REVIEW_MODEL, TEXT_MODEL, OpenAITextClient, text_cost
 from .openai_review import IncompleteReview, review_window
 from .settings import Settings
@@ -237,9 +244,8 @@ class Reenrichissement(BaseModel):
 
 
 class ClientError(BaseModel):
-    job_id: int | None = None
+    job_id: int | None = Field(default=None, ge=1, le=2**63 - 1)
     stage: str = Field(default="", max_length=40)
-    file_name: str = Field(default="", max_length=500)
     message: str = Field(default="", max_length=4000)
 
 
@@ -334,19 +340,15 @@ def create_app(
     config = settings or Settings.from_env()
     db = database or Database(config.db_path)
     # One broker identity for every vault read: Gemini key, Google client.
-    broker_auth = BrokerAuth(
-        static_token=config.broker_token,
-        client_id=config.broker_client_id,
-        client_secret=config.broker_client_secret,
-        token_url=config.broker_token_url,
-    )
-    keys = gemini_key or GeminiKey(
-        url=config.broker_url,
-        auth=broker_auth,
-        item=config.broker_item,
-        field=config.broker_field,
-        static_key=config.dev_api_key,
-    )
+    broker_auth = BrokerAuth.from_settings(config)
+    if config.gemini_key_source == "portal":
+        keys = gemini_key or GeminiGrantKey(url=config.broker_url, auth=broker_auth)
+    elif config.gemini_key_source == "vault":
+        keys = gemini_key or GeminiKey(url=config.broker_url, auth=broker_auth,
+                                      item=config.broker_item, field=config.broker_field,
+                                      static_key=config.dev_api_key if config.dev_mode else "")
+    else:
+        raise RuntimeError("EKOVIDEO_GEMINI_KEY_SOURCE doit valoir vault ou portal.")
     openai_keys = openai_key or GeminiKey(
         url=config.broker_url, auth=broker_auth, item=config.openai_item,
         field="Clé API", static_key=config.dev_openai_key,
@@ -430,13 +432,8 @@ def create_app(
                     and (config.video_dossier or config.gcs_bucket))
 
     def stockage_disponible() -> bool:
-        if stockage_factory is not None:
-            return True
-        try:
-            stockage()  # Configuration locale uniquement, aucun appel à Google.
-        except StockageIndisponible:
-            return False
-        return True
+        # Browser deposits always require the shared Drive during the archive pilot.
+        return stockage_factory is not None or (stockage_configure() and bool(config.video_dossier))
 
     def effacer(job_id: int) -> None:
         """Supprime une réunion pour de bon, vidéo comprise.
@@ -445,14 +442,18 @@ def create_app(
         corbeille et on réessaiera, plutôt que de laisser un fichier
         orphelin que plus rien ne référence.
         """
-        if db.has_archive_copy(job_id):
-            raise ArchiveRetentionPending(
-                "Réunion conservée dans la corbeille. Le responsable de conservation doit retirer ses copies pilotes."
-            )
-        job = db.get_job(job_id) or {}
-        if job.get("video_file_id"):
-            stockage().supprimer(str(job["video_file_id"]))
-        db.supprimer_job(job_id)
+        with db.reserve_trash_purge(job_id) as (file_id, retry):
+            try:
+                if file_id and not db.media_in_use(file_id, excluding_job=job_id):
+                    stockage().supprimer(file_id)
+            except PurgeOutcomeUnknown:
+                raise
+            except StockageIndisponible:
+                if not retry:
+                    db.release_trash_purge(job_id)
+                raise
+            db.supprimer_job(job_id)
+
     coffre = Coffre(config.secret_key)
 
     def odoo_pour(owner_id: int) -> OdooGateway:
@@ -484,7 +485,30 @@ def create_app(
     # embarque `dist`. En développement on lance plutôt `npm run dev`,
     # qui sert le client et relaie /api ici.
     static_dir = Path(__file__).resolve().parent.parent / "client" / "dist"
-    app = FastAPI(title="EkoVideo", version="1.0")
+
+    async def expire_client_errors() -> None:
+        while True:
+            try:
+                await asyncio.to_thread(db.purge_client_errors)
+            except sqlite3.Error:
+                log.exception("Impossible de purger les diagnostics du navigateur.")
+            await asyncio.sleep(24 * 3600)
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        async with asyncio.TaskGroup() as group:
+            expiry = group.create_task(expire_client_errors())
+            try:
+                yield
+            finally:
+                expiry.cancel()
+
+    app = FastAPI(title="EkoVideo", version="1.0", lifespan=lifespan)
+
+    @app.exception_handler(TrashPurgeConflict)
+    async def trash_conflict(_request: Request, exc: TrashPurgeConflict) -> JSONResponse:
+        return JSONResponse({"detail": str(exc)}, status_code=status.HTTP_409_CONFLICT)
+
     app.state.settings = config
     app.state.db = db
     app.state.keys = keys
@@ -953,15 +977,14 @@ def create_app(
     def client_error(
         report: ClientError, request: Request, owner_id: int = Depends(current_user)
     ) -> Response:
-        """Ce que le navigateur a vu échouer, dans les journaux du serveur.
-
-        Une erreur d'encodage ou d'envoi n'arrive jamais jusqu'ici d'elle-
-        même : sans ce relais, on ne sait d'un « network error » que ce
-        qu'en dit la personne qui l'a eu."""
+        """Retient les diagnostics techniques sur les échecs locaux."""
+        stage = report.stage if report.stage in {"archivage", "compression", "encodage", "envoi"} else "inconnue"
+        message = error_summary(report.message)
+        browser = browser_family(request.headers.get("user-agent", ""))
+        job_id = db.record_client_error(owner_id, report.job_id, stage, message, browser)
         log.warning(
-            "erreur navigateur : utilisateur=%s job=%s étape=%s fichier=%s message=%s agent=%s",
-            owner_id, report.job_id, report.stage, report.file_name[:120],
-            report.message[:500], request.headers.get("user-agent", "")[:160],
+            "erreur navigateur : utilisateur=%s job=%s étape=%s message=%s navigateur=%s",
+            owner_id, job_id, stage, message, browser,
         )
         return Response(status_code=status.HTTP_204_NO_CONTENT)
 
@@ -1107,9 +1130,9 @@ def create_app(
             try:
                 effacer(int(job["id"]))
                 supprimees.append(int(job["id"]))
-            except ArchiveRetentionPending:
+            except (ArchiveRetentionPending, PilotRetentionRequired):
                 retained += 1
-            except StockageIndisponible as exc:
+            except (StockageIndisponible, TrashPurgeConflict) as exc:
                 log.warning("réunion %s gardée à la corbeille : %s", job["id"], exc)
         result = {"deleted": supprimees}
         if retained:
@@ -1152,6 +1175,8 @@ def create_app(
         morceaux à transcript, qui les relaie.
         """
         job = owned_job(job_id, owner_id)
+        if job["purge_pending"]:
+            raise TrashPurgeConflict("Cette réunion est en cours de suppression.")
         if job["video_file_id"] and not payload.remplacer:
             raise HTTPException(
                 status.HTTP_409_CONFLICT, "Cette réunion a déjà sa vidéo."
@@ -1162,16 +1187,60 @@ def create_app(
             )
         except StockageIndisponible as exc:
             raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc)) from exc
-        db.ouvrir_envoi_video(job_id, session, payload.taille)
-        return {"morceau": MORCEAU}
+        upload_id = db.ouvrir_envoi_video(job_id, session, payload.taille)
+        return {"morceau": MORCEAU, "upload_id": upload_id}
+
+    def check_archive_upload(job: dict, upload_id: str | None) -> None:
+        if upload_id is not None and job["video_upload_id"] != upload_id:
+            raise HTTPException(status.HTTP_409_CONFLICT, "Un nouvel envoi a remplacé celui-ci.")
+
+    def commit_archive_progress(job: dict, progress: UploadProgress) -> dict:
+        total = int(job["video_bytes"])
+        if not 0 <= progress.offset <= total or bool(progress.file_id) != (progress.offset == total):
+            raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Le stockage n’a pas confirmé le fichier attendu.")
+        if not db.record_upload_receipt(job["id"], job["video_session"], int(job["video_received"] or 0),
+                                        progress.offset, progress.file_id):
+            raise HTTPException(status.HTTP_409_CONFLICT, "La position de l’envoi a changé.")
+        old_file = job["video_file_id"]
+        if progress.file_id and old_file and old_file != progress.file_id and not db.media_in_use(old_file):
+            try:
+                stockage().supprimer(old_file)
+            except StockageIndisponible as exc:
+                log.warning("vidéo %s remplacée mais gardée (réunion %s) : %s", old_file, job["id"], exc)
+        return {"recu": progress.offset, "total": total, "termine": bool(progress.file_id)}
+
+    def known_archive_progress(job: dict) -> dict:
+        total = int(job["video_bytes"] or 0)
+        completed = bool(job["video_file_id"] and not job["video_session"])
+        return {"recu": total if completed else int(job["video_received"] or 0),
+                "total": total, "termine": completed}
+
+    @app.post("/api/jobs/{job_id}/video/progress")
+    def archive_progress(job_id: int, request: Request, owner_id: int = Depends(current_user)) -> dict:
+        job = owned_job(job_id, owner_id)
+        upload_id = request.headers.get("X-Archive-Upload")
+        if not upload_id:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "Identifiant d’envoi requis.")
+        check_archive_upload(job, upload_id)
+        if not job["video_session"]:
+            return known_archive_progress(job)
+        try:
+            progress = stockage().upload_progress(job["video_session"], int(job["video_bytes"]))
+        except StockageIndisponible as exc:
+            raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc)) from exc
+        return commit_archive_progress(job, progress)
 
     @app.put("/api/jobs/{job_id}/video")
     async def envoyer_morceau_video(
         job_id: int, debut: int, request: Request, owner_id: int = Depends(current_user)
     ) -> dict:
         job = owned_job(job_id, owner_id)
+        upload_id = request.headers.get("X-Archive-Upload")
+        check_archive_upload(job, upload_id)
         session = job["video_session"]
         if not session:
+            if upload_id and job["video_file_id"]:
+                return known_archive_progress(job)
             raise HTTPException(
                 status.HTTP_409_CONFLICT, "Aucun envoi de vidéo en cours pour cette réunion."
             )
@@ -1182,24 +1251,36 @@ def create_app(
                 f"Morceau vide ou trop gros (au plus {MORCEAU // (1024 * 1024)} Mio).",
             )
         total = int(job["video_bytes"] or 0)
+        end = debut + len(octets)
+        if debut < 0 or end > total:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "Morceau hors de la taille annoncée.")
         try:
-            fichier_id = await asyncio.to_thread(
-                stockage().envoyer_morceau, session, debut, octets, total
-            )
+            # An old browser may already have sent chunks before the server
+            # was upgraded. Its database row has no confirmed offset yet.
+            if job["video_received"] is None:
+                observed = await asyncio.to_thread(stockage().upload_progress, session, total)
+                state = await asyncio.to_thread(commit_archive_progress, job, observed)
+                if state["termine"]:
+                    return state
+                job["video_received"] = observed.offset
+            received = int(job["video_received"])
+            if debut > received:
+                raise HTTPException(status.HTTP_409_CONFLICT, "Des octets précédents manquent.")
+            if end <= received:
+                return known_archive_progress(job)
+            # An older tab repeats a whole chunk after a lost response.
+            # Keep its already stored prefix and send just the missing bytes.
+            remaining = octets[received - debut:]
+            progress = await asyncio.to_thread(stockage().upload_chunk, session, received, remaining, total)
+            if not received <= progress.offset <= end:
+                raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Le stockage a renvoyé une position incohérente.")
+            state = await asyncio.to_thread(commit_archive_progress, job, progress)
         except StockageIndisponible as exc:
             raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc)) from exc
-        if fichier_id:
-            remplacee = db.terminer_envoi_video(job_id, fichier_id)
-            # L'ancienne n'est effacée qu'une fois la nouvelle entière. Si
-            # le stockage refuse, la réunion est à jour quand même : on le
-            # note pour la retrouver, sans faire échouer l'envoi.
-            if remplacee:
-                try:
-                    await asyncio.to_thread(stockage().supprimer, remplacee)
-                except StockageIndisponible as exc:
-                    log.warning("vidéo %s remplacée mais gardée (réunion %s) : %s",
-                                remplacee, job_id, exc)
-        return {"recu": debut + len(octets), "total": total, "termine": bool(fichier_id)}
+        if not upload_id and progress.offset < end:
+            # Old clients advance a full chunk on any HTTP success.
+            raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Morceau reçu en partie. Réessayer.")
+        return state
 
     @app.get("/api/jobs/{job_id}/video")
     def lire_video(
@@ -1226,6 +1307,8 @@ def create_app(
         traitement = "processing" in (
             request.headers.get("x-video-purpose"), request.query_params.get("purpose"),
         )
+        if job["video_stored_bytes"] is None and (size := reponse.file_size) is not None:
+            db.remember_stored_size(job_id, job["video_file_id"], size)
         if plage in ("", "bytes=0-") and not traitement:
             db.compter_lecture_video(job_id)
         return StreamingResponse(
@@ -1271,7 +1354,7 @@ def create_app(
                 try:
                     effacer(perime)
                     log.info("corbeille : réunion %s purgée", perime)
-                except StockageIndisponible as exc:
+                except (StockageIndisponible, TrashPurgeConflict) as exc:
                     log.warning("corbeille : réunion %s gardée : %s", perime, exc)
         response.headers["X-Total-Count"] = str(db.count_jobs(owner_id, etat, status))
         return [
@@ -1289,9 +1372,10 @@ def create_app(
                 "archived_at": job["archived_at"],
                 "deleted_at": job["deleted_at"],
                 "meeting_date": job["meeting_date"],
-                # De quoi retraiter depuis la liste : la vidéo stockée est
-                # relue par le navigateur, qui doit en connaître le poids.
-                "video_bytes": job["video_bytes"] if job["video_file_id"] else None,
+                # Une archive ancienne peut rester lisible avant que sa
+                # taille soit retrouvée lors d'une lecture.
+                "has_video": bool(job["video_file_id"]),
+                "video_bytes": job["video_stored_bytes"],
                 "reprocessable": job["status"] in REPROCESSABLE and not job["transcript"],
                 # Seulement pour ce qui tourne encore : la bibliothèque
                 # montre une réunion en cours progresser pendant qu'on en
@@ -1363,7 +1447,7 @@ def create_app(
             "video": {
                 "presente": bool(job["video_file_id"]),
                 "en_cours": bool(job["video_session"]),
-                "octets": job["video_bytes"],
+                "octets": job["video_stored_bytes"],
                 "deposee_le": job["video_uploaded_at"],
                 "lectures": job["video_lectures"] or 0,
             },
@@ -1573,11 +1657,34 @@ def create_app(
     # -- portal sign-in (keycloak-jwt mode only) -------------------------
 
     if oidc is not None:
+        def login_error(request: Request, code: int, message: str, next_path: str = "/") -> Response:
+            headers = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer", "Vary": "Accept"}
+            if "text/html" not in request.headers.get("accept", "").lower():
+                return JSONResponse({"detail": message}, status_code=code, headers=headers)
+            retry = "/oidc/login"
+            if next_path != "/":
+                retry += "?" + urlencode({"next": safe_next(next_path)})
+            headers["Content-Security-Policy"] = (
+                "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'"
+            )
+            return HTMLResponse(f"""<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Connexion à Transcript</title>
+<style>
+:root {{color-scheme:light dark;font:100%/1.5 system-ui,sans-serif}}
+body {{max-width:32rem;margin:12vh auto;padding:0 1.5rem}}
+h1 {{font-size:1.75rem;line-height:1.2}}
+a {{display:inline-block;padding:.65rem 1rem;background:#165e55;color:white;border-radius:.5rem}}
+a:focus-visible {{outline:3px solid currentColor;outline-offset:3px}}
+</style></head><body><main><h1>Connexion à Transcript</h1>
+<p>{html.escape(message)}</p><a href="{html.escape(retry, quote=True)}">Reprendre la connexion</a>
+</main></body></html>""", status_code=code, headers=headers)
+
         @app.get("/oidc/login", include_in_schema=False)
-        def oidc_login_start(next: str = "/") -> RedirectResponse:
+        def oidc_login_start(request: Request, next: str = "/") -> Response:
             if not oidc.configured:
-                raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE,
-                                    "Connexion par le portail pas encore configurée.")
+                return login_error(request, 503, "La connexion par le Portail est indisponible. "
+                                  "Réessayez dans quelques minutes.", next)
             state, nonce = secrets.token_urlsafe(24), secrets.token_urlsafe(24)
             verifier, challenge = pkce_pair()
             db.save_oidc_login(state, nonce, verifier, safe_next(next))
@@ -1586,20 +1693,29 @@ def create_app(
                 status_code=status.HTTP_302_FOUND)
 
         @app.get("/oidc/callback", include_in_schema=False)
-        def oidc_callback(state: str = "", code: str = "", error: str = "") -> Response:
+        def oidc_callback(request: Request, state: str = "", code: str = "", error: str = "") -> Response:
             pending = db.pop_oidc_login(state) if state else None
-            if error or not code or pending is None:
-                # Expired, replayed or refused: start again rather than explain.
+            next_path = pending["next_path"] if pending else "/"
+            if error:
+                message = ("La connexion a été interrompue au Portail." if error == "access_denied"
+                           else "Le Portail n’a pas pu terminer la connexion.")
+                return login_error(request, 401, message, next_path)
+            if not code or pending is None:
+                if "text/html" in request.headers.get("accept", "").lower():
+                    return login_error(request, 401, "Ce lien de connexion a expiré ou a déjà servi.", next_path)
                 return RedirectResponse("/oidc/login", status_code=status.HTTP_302_FOUND)
             try:
                 tokens = oidc.exchange(code, pending["verifier"])
                 identity = oidc.identity(str(tokens.get("id_token") or ""), pending["nonce"])
                 owner = db.user_id_for_keycloak(identity, link_legacy=config.keycloak_link_legacy)
-            except AuthError as exc:
-                raise HTTPException(status.HTTP_401_UNAUTHORIZED, str(exc)) from exc
-            except IdentityConflict as exc:
-                raise HTTPException(status.HTTP_403_FORBIDDEN, str(exc)) from exc
-            response = RedirectResponse(pending["next_path"], status_code=status.HTTP_302_FOUND)
+            except AuthError:
+                return login_error(request, 401, "Transcript n’a pas pu confirmer votre identité auprès du Portail. "
+                                  "Si le problème persiste, contactez votre administrateur.", next_path)
+            except IdentityConflict:
+                return login_error(request, 403, "Le compte du Portail n’a pas pu être associé à votre bibliothèque. "
+                                  "Contactez votre administrateur.", next_path)
+            response = RedirectResponse(next_path, status_code=status.HTTP_302_FOUND,
+                                        headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
             response.set_cookie(
                 SESSION_COOKIE, db.open_web_session(owner, SESSION_HOURS),
                 max_age=int(SESSION_HOURS * 3600), httponly=True, secure=True,
@@ -1933,6 +2049,18 @@ def create_app(
         return {"message_id": message_id, "model": payload.model,
                 "record_id": payload.record_id}
 
+    def _context_sol(api_key, step, run_sol, run_terra):
+        sol = SolContextConnection(api_key)
+        try:
+            with sol:
+                return run_sol(sol), 0.0
+        except CloudTranscriptionError:
+            log.warning("Contexte OpenAI : reprise avec Terra pour %s.", step)
+        if sol.usage.input_tokens or sol.usage.output_tokens:
+            db.add_api_usage(job_id=None, provider="openai", step=f"{step}_repli",
+                             **sol.usage.to_dict())
+        return run_terra(), sol.usage.cost_usd
+
     @app.post("/api/probe")
     async def sonder(
         request: Request, moment: str = "", owner_id: int = Depends(current_user)
@@ -1953,22 +2081,45 @@ def create_app(
                 "Fenêtre trop lourde pour une sonde : cinq minutes suffisent.",
             )
 
-        chemin = config.chunk_dir / f"sonde{owner_id}_{int(time.time()*1000)}{CHUNK_SUFFIX}"
         _, openai_context = engine_selection()
         context_keys = openai_keys if openai_context else keys
         context_provider = "openai" if openai_context else "gemini"
         investigation_model = TEXT_MODEL if openai_context else MODELE_ENQUETE
-        chemin.write_bytes(corps)
+        instant = _instant(moment) if openai_context else None
+        agenda_hint = None
         try:
-            indices = await asyncio.to_thread(
-                identifier, str(chemin), api_key=context_keys.get(),
-                **({"model_id": TEXT_MODEL} if openai_context else {})
-            )
+            with TemporaryDirectory(prefix="sonde-", dir=config.chunk_dir) as folder:
+                chemin = Path(folder) / f"audio{CHUNK_SUFFIX}"
+                chemin.write_bytes(corps)
+
+                def listen():
+                    api_key = context_keys.get()
+                    retry_cost = 0.0
+
+                    def analyze(instructions, data, schema):
+                        nonlocal retry_cost
+                        result, retry_cost = _context_sol(
+                            api_key, "sonde_identification",
+                            lambda sol: sol.structured(instructions, data, schema),
+                            lambda: OpenAITextClient(api_key).structured(instructions, data, schema),
+                        )
+                        return result
+
+                    options = {"model_id": TEXT_MODEL} if openai_context else {}
+                    if openai_context and config.openai_context_sol_fast:
+                        options["structured"] = analyze
+                    return identifier(str(chemin), api_key=api_key, **options), retry_cost
+
+                if instant is None:
+                    indices, listen_retry_cost = await asyncio.to_thread(listen)
+                else:
+                    (indices, listen_retry_cost), agenda_hint = await asyncio.gather(
+                        asyncio.to_thread(listen),
+                        asyncio.to_thread(_agenda_enquete, owner_id, instant),
+                    )
         except (CloudTranscriptionError, SecretError) as exc:
             log.warning("sonde en échec : %s", exc)
             raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc)) from exc
-        finally:
-            _discard(chemin)
 
         db.add_api_usage(
             job_id=None,
@@ -1983,7 +2134,9 @@ def create_app(
         # L'enquête coûte du jugement, pas de l'audio : on la mène dans
         # un fil pour ne pas bloquer la boucle d'événements pendant ses
         # allers-retours avec Odoo.
-        enquete = await asyncio.to_thread(_enqueter, owner_id, indices, moment, openai_context=openai_context)
+        enquete = await asyncio.to_thread(
+            _enqueter, owner_id, indices, moment, openai_context=openai_context, agenda_hint=agenda_hint,
+        )
         db.add_api_usage(
             job_id=None,
             provider=context_provider,
@@ -1994,12 +2147,19 @@ def create_app(
             cost_usd=enquete.usage.cost_usd,
         )
 
+        if enquete.dossier:
+            candidates = [enquete.dossier, *enquete.autres]
+        else:
+            candidates = await asyncio.to_thread(
+                _candidats, owner_id, indices.groupes_de_recherche(config.sonde_ignore),
+            )
         return {
             "clues": indices.to_dict(),
             # Guider la recherche n'a de sens qu'avec une clé Odoo : sans
             # elle, l'interface ne le propose pas.
             "odoo": odoo_configure(owner_id),
-            "cost_usd": round(indices.usage.cost_usd + enquete.usage.cost_usd, 6),
+            "cost_usd": round(indices.usage.cost_usd + listen_retry_cost
+                              + enquete.usage.cost_usd + enquete.retry_cost_usd, 6),
             "investigation": {
                 **enquete.to_dict(),
                 # L'interface n'a pas à connaître le seuil : elle a
@@ -2013,11 +2173,7 @@ def create_app(
             # renonce, pour que la personne ait quand même une liste.
             # Le retenu d'abord, ses alternatives ensuite : se corriger
             # doit coûter un clic, pas une nouvelle enquête.
-            "candidates": (
-                [enquete.dossier, *enquete.autres] if enquete.dossier else _candidats(
-                    owner_id, indices.groupes_de_recherche(config.sonde_ignore)
-                )
-            ),
+            "candidates": candidates,
         }
 
     @app.post("/api/odoo/investigate")
@@ -2071,7 +2227,7 @@ def create_app(
             ),
             "candidates": propositions,
             "trace": enquete.journal,
-            "cost_usd": round(enquete.usage.cost_usd, 6),
+            "cost_usd": round(enquete.usage.cost_usd + enquete.retry_cost_usd, 6),
         }
 
     def odoo_configure(owner_id: int) -> bool:
@@ -2079,6 +2235,17 @@ def create_app(
             return bool(odoo_pour(owner_id).configured)
         except CoffreIndisponible:
             return False
+
+    def _agenda_enquete(owner_id: int, instant: datetime) -> dict | None:
+        hint: dict[str, Any] = {"heure_enregistrement_utc": instant.astimezone(timezone.utc).isoformat()}
+        try:
+            passerelle = odoo_pour(owner_id)
+            if not passerelle.configured:
+                return None
+            hint["reunions"] = passerelle.meetings(near=instant, window_hours=3.0)
+        except (CoffreIndisponible, OdooUnavailable):
+            hint["indisponible"] = True
+        return hint
 
     def _enqueter(
         owner_id: int,
@@ -2088,6 +2255,7 @@ def create_app(
         openai_context: bool,
         echanges: list[dict] | None = None,
         ecartes: list[dict] | None = None,
+        agenda_hint: dict | None = None,
     ) -> Conclusion:
         """Mène l'enquête avec la clé Odoo de la personne, ou renonce.
 
@@ -2102,22 +2270,28 @@ def create_app(
             return Conclusion(raison="Aucune clé API Odoo personnelle.")
         guidee = bool(echanges)
         try:
-            return (enqueter if guidee else enqueter_confirme)(
-                indices if isinstance(indices, dict) else indices.to_dict(),
-                chercher=lambda terme, modeles: passerelle.search_records(
-                    terme, modeles=modeles
-                ),
-                lire=passerelle.resume_dossier,
-                # L'agenda du moment de l'enregistrement : une réunion
-                # inscrite à cette heure-là pointe souvent déjà le
-                # dossier, et c'est le signal le plus fiable.
-                agenda=lambda: passerelle.meetings(
-                    near=_instant(moment), window_hours=3.0
-                ),
-                api_key=(openai_keys if openai_context else keys).get(),
-                **({"model_id": TEXT_MODEL} if openai_context else {}),
-                **({"echanges": echanges, "ecartes": ecartes} if guidee else {}),
-            )
+            run = enqueter if guidee else enqueter_confirme
+            api_key = (openai_keys if openai_context else keys).get()
+            options = {
+                "chercher": lambda terme, modeles: passerelle.search_records(terme, modeles=modeles),
+                "lire": cache(passerelle.resume_dossier),
+                "agenda": lambda: passerelle.meetings(near=_instant(moment), window_hours=3.0),
+                "api_key": api_key,
+            }
+            if openai_context:
+                options.update(model_id=TEXT_MODEL, agenda_hint=agenda_hint)
+            if guidee:
+                options.update(echanges=echanges, ecartes=ecartes)
+            donnees = indices if isinstance(indices, dict) else indices.to_dict()
+            if openai_context and config.openai_context_sol_fast:
+                conclusion, retry_cost = _context_sol(
+                    api_key, "sonde_enquete_guidee" if guidee else "sonde_enquete",
+                    lambda sol: run(donnees, investigation_factory=sol.investigator, **options),
+                    lambda: run(donnees, **options),
+                )
+                conclusion.retry_cost_usd = retry_cost
+                return conclusion
+            return run(donnees, **options)
         except (CloudTranscriptionError, SecretError) as exc:
             log.warning("enquête impossible : %s", exc)
             return Conclusion(raison=f"Enquête impossible : {exc}")
@@ -2213,7 +2387,7 @@ def create_app(
             verifier=device_verifier or KeycloakVerifier(
                 config.keycloak_issuer, config.keycloak_audience,
                 config.keycloak_device_party, config.keycloak_jwks_url,
-                jwk_client=keycloak._client()),
+                jwk_client=keycloak._client(), required_app_scope=f"app-{config.keycloak_audience}"),
         )
 
     register_recovery_routes(

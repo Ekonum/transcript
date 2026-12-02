@@ -23,6 +23,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from html import unescape
 from typing import Any
 from urllib.parse import urlparse
 
@@ -641,7 +642,21 @@ def search_meeting_events(
 # is rich HTML (``<p>``, ``<a>``, etc.) which adds noise to the LLM
 # prompt budget for zero benefit; the LLM works better on plain text.
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
-_HTML_ENTITY_RE = re.compile(r"&(?:nbsp|amp|lt|gt|quot|#\d+);")
+# Cells, paragraphs and line breaks separate words: stripped without a
+# separator, an Odoo table « <td>Module Kärcher</td><td>S00107</td> »
+# became « Module KärcherS00107 », which then landed in the glossary.
+_HTML_BREAK_RE = re.compile(
+    r"<\s*(?:br|/p|/div|/li|/tr|/h[1-6]|/blockquote|/ul|/ol|/table)\b[^>]*>", re.IGNORECASE
+)
+_HTML_CELL_RE = re.compile(r"<\s*/?\s*(?:td|th)\b[^>]*>", re.IGNORECASE)
+# Adjacent fields in pasted notes can meet at a formatting tag, e.g.
+# None<b>Camille</b><i>Rôle</i>. Only split before a new capital or number,
+# so inline formatting inside a word (P<strong>eppol</strong>) stays intact.
+_HTML_INLINE_JUNCTION_RE = re.compile(
+    r"(?<=\w)(?:</?(?i:b|i|strong|em|span)\b[^>]*>)+(?=[A-ZÀ-ÖØ-Þ0-9])"
+)
+# Odoo writes Python's empty values into some generated tables.
+_EMPTY_CELL_RE = re.compile(r"(?<![\w-])(?:None|False)(?![\w-])")
 _WS_RUN_RE = re.compile(r"[ \t]+")
 _NL_RUN_RE = re.compile(r"\n{3,}")
 
@@ -649,17 +664,19 @@ _NL_RUN_RE = re.compile(r"\n{3,}")
 def _html_to_text(raw: str) -> str:
     if not raw:
         return ""
-    text = _HTML_TAG_RE.sub("", str(raw))
-    # Translate the handful of HTML entities that crop up in Odoo
-    # bodies. Anything beyond ``&nbsp; &amp; &lt; &gt; &quot;`` and
-    # numeric refs is rare enough to ignore — the LLM tolerates it.
-    text = text.replace("&nbsp;", " ").replace("&amp;", "&").replace(
-        "&lt;", "<"
-    ).replace("&gt;", ">").replace("&quot;", '"')
-    text = _HTML_ENTITY_RE.sub("", text)
+    text = _HTML_BREAK_RE.sub("\n", str(raw))
+    # « | » between cells: the glossary's name regex joins words across
+    # a space, never across a bar.
+    text = _HTML_CELL_RE.sub(" | ", text)
+    text = _HTML_INLINE_JUNCTION_RE.sub(" | ", text)
+    text = _HTML_TAG_RE.sub("", text)
+    text = unescape(text).replace("\xa0", " ").replace("\u202f", " ")
+    text = _EMPTY_CELL_RE.sub("", text)
     text = _WS_RUN_RE.sub(" ", text)
+    text = re.sub(r"(?:\| *)+\|", "|", text)          # empty cells
+    text = re.sub(r"[ |]*\n[ |]*", "\n", text)        # bars at line edges
     text = _NL_RUN_RE.sub("\n\n", text)
-    return text.strip()
+    return text.strip(" |\n")
 
 
 # Fields we ask ``mail.message.read`` for. Author is a Many2one we
@@ -1285,6 +1302,8 @@ _MOTS_COURANTS = {
     "objectif", "note", "notes", "point", "points", "suite", "retour",
     "organisé", "organisée", "prévu", "prévue", "fait", "faite",
     "opportunité", "devis", "projet", "tâche", "réunion",
+    "projets", "audit", "étape", "email", "e-mail", "envoyer",
+    "nom", "prénom", "chef", "rôle", "none", "false",
     # Interjections : fréquentes dans un chatter recopié d'une
     # transcription, jamais un terme métier.
     "ah", "oh", "eh", "bah", "hein", "ouais", "était", "est", "côté",
@@ -1317,6 +1336,7 @@ _MOT_MINUSCULE_RE = re.compile(
 _ENTITY_RE = re.compile(
     r"\b([A-ZÉÈÊÀÂÎÔÛÇ][\wÉÈÊÀÂÎÔÛÇéèêàâîôûç'\-]+(?:[ ][A-ZÉÈÊÀÂÎÔÛÇ][\wÉÈÊÀÂÎÔÛÇéèêàâîôûç'\-]+){0,3})\b"
 )
+_ODOO_SALE_REFERENCE_RE = re.compile(r"S[0-9]{5,}", re.IGNORECASE)
 
 
 def extract_odoo_glossary_candidates(
@@ -1363,7 +1383,7 @@ def extract_odoo_glossary_candidates(
             if subject:
                 text_parts.append(subject)
 
-    combined = " ".join(text_parts)
+    combined = "\n".join(text_parts)
     candidates: list[str] = list(explicit_names)
     for match in _ENTITY_RE.finditer(combined):
         candidate = match.group(1).strip(" ,;:.!?'\"")
@@ -1398,6 +1418,8 @@ def extract_odoo_glossary_candidates(
             mots = cleaned.split(" ")
             while len(mots) > 1 and courant(mots[0]):
                 mots = mots[1:]
+            while mots and _ODOO_SALE_REFERENCE_RE.fullmatch(mots[-1]):
+                mots.pop()
             cleaned = " ".join(mots)
         if len(cleaned) < 2 or cleaned in _GLOSSARY_STOPWORDS:
             continue

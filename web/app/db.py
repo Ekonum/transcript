@@ -12,6 +12,7 @@ pyannote.
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import re
@@ -28,6 +29,14 @@ from zoneinfo import ZoneInfo
 from .user_identity import IdentityConflict, VerifiedKeycloakIdentity
 
 PARIS = ZoneInfo("Europe/Paris")
+
+
+class TrashPurgeConflict(RuntimeError):
+    """The meeting cannot be changed while its confirmed removal is in progress."""
+
+
+class PilotRetentionRequired(TrashPurgeConflict):
+    """A retained copy still needs a decision from the retention operator."""
 
 
 def meeting_date_utc(value: str | None) -> str | None:
@@ -101,6 +110,18 @@ CREATE TABLE IF NOT EXISTS jobs (
 );
 
 CREATE INDEX IF NOT EXISTS idx_jobs_owner ON jobs(owner_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS client_errors (
+    id         INTEGER PRIMARY KEY,
+    owner_id   INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    job_id     INTEGER REFERENCES jobs(id) ON DELETE CASCADE,
+    stage      TEXT NOT NULL,
+    message    TEXT NOT NULL,
+    browser    TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_client_errors_created ON client_errors(created_at);
+CREATE INDEX IF NOT EXISTS idx_client_errors_owner ON client_errors(owner_id, id DESC);
 
 CREATE TABLE IF NOT EXISTS job_chunks (
     job_id       INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
@@ -266,6 +287,7 @@ CREATE INDEX IF NOT EXISTS idx_recovered_checksum ON recovered_sources (checksum
 CREATE TABLE IF NOT EXISTS storage_archive_attempts (
     object_name TEXT PRIMARY KEY,
     job_id INTEGER NOT NULL,
+    drive_id TEXT,
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS storage_archive_attempts_job ON storage_archive_attempts(job_id);
@@ -315,6 +337,7 @@ class Database:
         nouvelles colonnes s'ajoutent, la table ne se recrée pas.
         """
         self._ensure_column(conn, "storage_migrations", "restored_at", "TEXT")
+        self._ensure_column(conn, "storage_archive_attempts", "drive_id", "TEXT")
         for colonne, ddl in (
             ("odoo_login", "TEXT"),
             ("odoo_key_chiffree", "TEXT"),
@@ -348,14 +371,19 @@ class Database:
             ("meeting_date", "TEXT"),
             ("video_file_id", "TEXT"),
             ("video_bytes", "INTEGER"),
+            # video_bytes is also the promised size of an active upload.
+            # Keep the size of the still-readable file separately.
+            ("video_stored_bytes", "INTEGER"),
             ("video_session", "TEXT"),
-            # Bytes already relayed to storage for the upload in progress:
-            # where a resumable (tus) upload picks up after a network cut.
+            # Last committed storage receipt shared by phone and browser.
             ("video_received", "INTEGER"),
+            # Public correlation ID, independent of the private storage URL.
+            ("video_upload_id", "TEXT"),
             ("video_uploaded_at", "TEXT"),
             ("video_lectures", "INTEGER NOT NULL DEFAULT 0"),
             ("archived_at", "TEXT"),
             ("deleted_at", "TEXT"),
+            ("purge_pending", "INTEGER NOT NULL DEFAULT 0"),
         ):
             self._ensure_column(conn, "jobs", colonne, ddl)
 
@@ -374,6 +402,14 @@ class Database:
                 "UPDATE jobs SET meeting_date = ? WHERE id = ?",
                 (meeting_date_utc(row["meeting_date"]), row["id"]),
             )
+
+        # A previous version already overwrote video_bytes for a replacement
+        # in progress. Only completed archives are safe to backfill locally.
+        conn.execute(
+            """UPDATE jobs SET video_stored_bytes = video_bytes
+               WHERE video_file_id IS NOT NULL AND video_session IS NULL
+                 AND video_bytes > 0 AND video_stored_bytes IS NULL"""
+        )
 
     def _ensure_column(self, conn, table: str, column: str, ddl: str) -> None:
         """Ajout de colonne idempotent — le pendant du helper de sync-hub.
@@ -407,6 +443,29 @@ class Database:
         conn = self._conn()
         with conn:
             yield conn
+
+    def record_client_error(self, owner_id: int, job_id: int | None, stage: str,
+                            message: str, browser: str) -> int | None:
+        with self.connect() as conn:
+            # The browser may report before a job exists. It can only attach
+            # a diagnostic to its own job, even while a job is being deleted.
+            linked = conn.execute(
+                """INSERT INTO client_errors(owner_id, job_id, stage, message, browser)
+                   VALUES (?, (SELECT id FROM jobs WHERE id = ? AND owner_id = ?), ?, ?, ?)
+                   RETURNING job_id""",
+                (owner_id, job_id, owner_id, stage, message, browser),
+            ).fetchone()["job_id"]
+            conn.execute(
+                """DELETE FROM client_errors WHERE owner_id = ? AND id <= (
+                     SELECT id FROM client_errors WHERE owner_id = ?
+                     ORDER BY id DESC LIMIT 1 OFFSET 200
+                   )""", (owner_id, owner_id),
+            )
+            return linked
+
+    def purge_client_errors(self) -> None:
+        with self.connect() as conn:
+            conn.execute("DELETE FROM client_errors WHERE created_at <= datetime('now', '-30 days')")
 
     # -- utilisateurs --------------------------------------------------
 
@@ -786,11 +845,42 @@ class Database:
     def restaurer_job(self, job_id: int) -> None:
         """Ressort d'archive comme de corbeille : un seul geste à retenir."""
         with self.connect() as conn:
-            conn.execute(
+            changed = conn.execute(
                 "UPDATE jobs SET deleted_at = NULL, archived_at = NULL, "
-                "updated_at = ? WHERE id = ?",
+                "updated_at = ? WHERE id = ? AND purge_pending = 0",
                 (datetime.now().isoformat(timespec="seconds"), job_id),
-            )
+            ).rowcount
+        if not changed:
+            raise TrashPurgeConflict("La suppression définitive empêche de restaurer cette réunion.")
+
+    @contextmanager
+    def reserve_trash_purge(self, job_id: int) -> Iterator[tuple[str | None, bool]]:
+        """Reserve the media before contacting storage. Never hold SQLite during network I/O.
+
+        Only purges share the process lock. A retry can recover a durable marker
+        after a worker crash, without racing a worker still removing the media.
+        """
+        with self.path.with_name(self.path.name + ".purge.lock").open("a+b") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise TrashPurgeConflict("Une suppression est déjà en cours. Réessaie dans un instant.") from exc
+            with self.connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                job = conn.execute("SELECT video_file_id, deleted_at, purge_pending FROM jobs WHERE id = ?",
+                                   (job_id,)).fetchone()
+                if not job or not job["deleted_at"]:
+                    raise TrashPurgeConflict("Cette réunion a quitté la corbeille.")
+                if self.has_archive_copy(job_id):
+                    raise PilotRetentionRequired(
+                        "Réunion conservée dans la corbeille. Le responsable de conservation doit retirer ses copies pilotes."
+                    )
+                conn.execute("UPDATE jobs SET purge_pending = 1 WHERE id = ?", (job_id,))
+            yield job["video_file_id"], bool(job["purge_pending"])
+
+    def release_trash_purge(self, job_id: int) -> None:
+        with self.connect() as conn:
+            conn.execute("UPDATE jobs SET purge_pending = 0 WHERE id = ?", (job_id,))
 
     def supprimer_job(self, job_id: int) -> None:
         """Suppression définitive, index de recherche compris.
@@ -803,14 +893,18 @@ class Database:
             conn.execute("DELETE FROM segments_fts WHERE job_id = ?", (job_id,))
             conn.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
 
-    def ouvrir_envoi_video(self, job_id: int, session: str, taille: int) -> None:
+    def ouvrir_envoi_video(self, job_id: int, session: str, taille: int) -> str:
         """La vidéo déjà là, s'il y en a une, reste lisible jusqu'à ce que
         la nouvelle soit entière : un envoi abandonné ne la perd pas."""
+        upload_id = secrets.token_hex(16)
         with self.connect() as conn:
-            conn.execute(
-                "UPDATE jobs SET video_session = ?, video_bytes = ? WHERE id = ?",
-                (session, int(taille), job_id),
-            )
+            changed = conn.execute(
+                "UPDATE jobs SET video_session = ?, video_bytes = ?, video_received = 0, "
+                "video_upload_id = ? WHERE id = ? AND purge_pending = 0", (session, int(taille), upload_id, job_id),
+            ).rowcount
+        if not changed:
+            raise TrashPurgeConflict("Cette réunion est en cours de suppression.")
+        return upload_id
 
     # -- migration Drive → Cloud Storage --------------------------------
 
@@ -818,9 +912,9 @@ class Database:
         """Références Drive actives dont le transfert est terminé."""
         with self.connect() as conn:
             rows = conn.execute(
-                "SELECT id, video_file_id, video_bytes FROM jobs "
+                "SELECT id, video_file_id, video_stored_bytes AS video_bytes FROM jobs "
                 "WHERE trim(video_file_id) != '' AND deleted_at IS NULL AND video_uploaded_at IS NOT NULL "
-                "AND video_bytes > 0 AND COALESCE(video_session, '') = '' "
+                "AND video_stored_bytes > 0 AND COALESCE(video_session, '') = '' "
                 "AND instr(video_file_id, ':') = 0 ORDER BY id"
             ).fetchall()
         return [dict(r) for r in rows]
@@ -829,24 +923,36 @@ class Database:
         with self.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             active = conn.execute(
-                "SELECT 1 FROM jobs WHERE id = ? AND video_file_id = ? AND video_bytes = ? "
+                "SELECT 1 FROM jobs WHERE id = ? AND video_file_id = ? AND video_stored_bytes = ? "
                 "AND deleted_at IS NULL AND COALESCE(video_session, '') = '' AND video_uploaded_at IS NOT NULL",
                 (job["id"], job["video_file_id"], job["video_bytes"]),
             ).fetchone()
             if not active:
                 return False
             conn.execute(
-                "INSERT OR IGNORE INTO storage_archive_attempts (object_name, job_id, created_at) VALUES (?, ?, ?)",
-                (object_name, job["id"], datetime.now(timezone.utc).isoformat(timespec="seconds")),
+                "INSERT INTO storage_archive_attempts (object_name, job_id, drive_id, created_at) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(object_name) DO UPDATE SET drive_id = excluded.drive_id "
+                "WHERE storage_archive_attempts.job_id = excluded.job_id AND storage_archive_attempts.drive_id IS NULL",
+                (object_name, job["id"], job["video_file_id"], datetime.now(timezone.utc).isoformat(timespec="seconds")),
             )
         return True
 
     def has_archive_copy(self, job_id: int) -> bool:
+        # Keep the caller's write reservation when reading inside a transaction.
+        return self._conn().execute(
+            "SELECT 1 FROM storage_migrations WHERE job_id = ? "
+            "UNION ALL SELECT 1 FROM storage_archive_attempts WHERE job_id = ? LIMIT 1",
+            (job_id, job_id),
+        ).fetchone() is not None
+
+    def media_in_use(self, file_id: str, *, excluding_job: int = 0) -> bool:
+        """Check current media and both pilot ledgers in the same snapshot."""
         with self.connect() as conn:
             return conn.execute(
-                "SELECT 1 FROM storage_migrations WHERE job_id = ? "
-                "UNION ALL SELECT 1 FROM storage_archive_attempts WHERE job_id = ? LIMIT 1",
-                (job_id, job_id),
+                "SELECT 1 FROM jobs WHERE video_file_id = ? AND id != ? "
+                "UNION ALL SELECT 1 FROM storage_migrations WHERE drive_id = ? OR gcs_id = ? "
+                "UNION ALL SELECT 1 FROM storage_archive_attempts WHERE drive_id = ? LIMIT 1",
+                (file_id, excluding_job, file_id, file_id, file_id),
             ).fetchone() is not None
 
     def basculer_video(self, job_id: int, drive_id: str, gcs_id: str, taille: int, md5: str, object_name: str) -> bool:
@@ -856,7 +962,7 @@ class Database:
             changed = conn.execute(
                 "UPDATE jobs SET video_file_id = ? WHERE id = ? AND video_file_id = ? "
                 "AND COALESCE(video_session, '') = '' AND deleted_at IS NULL "
-                "AND video_uploaded_at IS NOT NULL AND video_bytes = ?",
+                "AND video_uploaded_at IS NOT NULL AND video_stored_bytes = ?",
                 (gcs_id, job_id, drive_id, taille),
             ).rowcount
             if changed:
@@ -882,7 +988,7 @@ class Database:
         with self.connect() as conn:
             changed = conn.execute(
                 "UPDATE jobs SET video_file_id = ? WHERE id = ? AND video_file_id = ? "
-                "AND video_bytes = ? AND deleted_at IS NULL AND COALESCE(video_session, '') = '' "
+                "AND video_stored_bytes = ? AND deleted_at IS NULL AND COALESCE(video_session, '') = '' "
                 "AND EXISTS (SELECT 1 FROM storage_migrations WHERE job_id = ? AND gcs_id = ? "
                 "AND drive_id = ? AND drive_deleted_at IS NULL)",
                 (migration["drive_id"], migration["job_id"], migration["gcs_id"], migration["size_bytes"],
@@ -895,19 +1001,24 @@ class Database:
                 )
         return bool(changed)
 
-    def terminer_envoi_video(self, job_id: int, fichier_id: str) -> str | None:
-        """Rend l'identifiant de la vidéo remplacée, à effacer du stockage."""
+    def attach_recovered_video(self, job_id: int, file_id: str, size: int) -> bool:
+        """Publish a server-side copy only while the meeting still has no recording."""
         with self.connect() as conn:
-            ancienne = conn.execute(
-                "SELECT video_file_id FROM jobs WHERE id = ?", (job_id,)
-            ).fetchone()
-            conn.execute(
-                "UPDATE jobs SET video_file_id = ?, video_session = NULL, "
-                "video_uploaded_at = ? WHERE id = ?",
-                (fichier_id, datetime.now().isoformat(timespec="seconds"), job_id),
+            result = conn.execute(
+                "UPDATE jobs SET video_file_id = ?, video_stored_bytes = NULLIF(?, 0), "
+                "video_bytes = ?, video_session = NULL, video_received = NULL, video_upload_id = NULL, "
+                "video_uploaded_at = ? WHERE id = ? AND purge_pending = 0 AND video_file_id IS NULL AND video_session IS NULL",
+                (file_id, size, size, datetime.now().isoformat(timespec="seconds"), job_id),
             )
-        precedente = ancienne["video_file_id"] if ancienne else None
-        return precedente if precedente and precedente != fichier_id else None
+            return result.rowcount == 1
+
+    def remember_stored_size(self, job_id: int, file_id: str, size: int) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                """UPDATE jobs SET video_stored_bytes = ?
+                   WHERE id = ? AND video_file_id = ? AND video_stored_bytes IS NULL""",
+                (size, job_id, file_id),
+            )
 
     def compter_lecture_video(self, job_id: int) -> None:
         """Chaque lecture est comptée : en stockage froid, c'est elle qui
@@ -931,14 +1042,6 @@ class Database:
                     (limite,),
                 )
             ]
-
-    def purger_corbeille(self, jours: int) -> list[int]:
-        """Vide ce qui a dépassé le délai de rétention. Rend les
-        identifiants supprimés, pour que ça se journalise."""
-        perimes = self.corbeille_perimee(jours)
-        for job_id in perimes:
-            self.supprimer_job(job_id)
-        return perimes
 
     def renommer_interlocuteurs(self, job_id: int, carte: dict[str, str]) -> dict[str, str]:
         """Applique les noms choisis aux répliques, pas seulement à la carte.
@@ -1553,14 +1656,30 @@ class Database:
             row = conn.execute(
                 "SELECT * FROM jobs WHERE owner_id = ? AND deleted_at IS NULL "
                 "AND json_extract(context_json, '$.recovered_from') = 'mobile' "
-                "AND json_extract(context_json, '$.checksum') = ? ORDER BY id LIMIT 1",
+                "AND json_extract(context_json, '$.checksum') = ? "
+                "ORDER BY (video_file_id IS NOT NULL AND video_session IS NULL) DESC, "
+                "(video_session IS NOT NULL) DESC, id LIMIT 1",
                 (owner_id, sha256),
             ).fetchone()
         return dict(row) if row else None
 
-    def set_video_received(self, job_id: int, received: int) -> None:
+    def record_upload_receipt(
+        self, job_id: int, session: str, previous: int, received: int, file_id: str | None,
+    ) -> bool:
+        """Commit a receipt only if no concurrent request has advanced or replaced this upload."""
         with self.connect() as conn:
-            conn.execute("UPDATE jobs SET video_received = ? WHERE id = ?", (int(received), job_id))
+            result = conn.execute(
+                "UPDATE jobs SET video_received = ?, "
+                "video_file_id = COALESCE(?, video_file_id), "
+                "video_stored_bytes = COALESCE(?, video_stored_bytes), "
+                "video_uploaded_at = COALESCE(?, video_uploaded_at), "
+                "video_session = ? "
+                "WHERE id = ? AND purge_pending = 0 AND video_session = ? AND COALESCE(video_received, 0) = ?",
+                (received, file_id, received if file_id else None,
+                 datetime.now().isoformat(timespec="seconds") if file_id else None,
+                 None if file_id else session, job_id, session, previous),
+            )
+            return result.rowcount == 1
 
     def unfinished_mac_job(self, owner_id: int, checksum: str) -> dict[str, Any] | None:
         """La réunion créée pour un envoi depuis le Mac et restée sans
@@ -1581,7 +1700,7 @@ class Database:
         sous un autre chemin (l'app macOS, un envoi à la main)."""
         with self.connect() as conn:
             rows = conn.execute(
-                "SELECT id, owner_id, filename, duration_seconds, video_bytes, "
+                "SELECT id, owner_id, filename, duration_seconds, video_stored_bytes AS video_bytes, "
                 "COALESCE(meeting_date, created_at) AS quand FROM jobs"
             ).fetchall()
         return [dict(r) for r in rows]

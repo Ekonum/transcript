@@ -334,6 +334,7 @@ class RecoveryApiTestCase(unittest.TestCase):
         self.assertEqual(fiche["status"], "recovered")
         self.assertEqual(fiche["meeting_date"], "2026-09-21T16:34+00:00", "18 h 34 à Paris, rangée en UTC")
         self.assertTrue(fiche["video"]["presente"])
+        self.assertEqual(fiche["video"]["octets"], int(self.google.fichiers["f1"]["size"]))
 
         # Relancer ne récupère pas deux fois, et l'inventaire le montre.
         self.assertEqual(self.client.post("/api/recovery/drive/f1", json={}).status_code, 409)
@@ -348,6 +349,15 @@ class RecoveryApiTestCase(unittest.TestCase):
         )
         self.db.set_meeting_date(job_id, "2026-09-21T18:34")
         return job_id
+
+    def test_recovery_keeps_an_original_used_by_transcript(self):
+        self._connecter()
+        other = self._reunion_deja_transcrite()
+        self.assertTrue(self.db.attach_recovered_video(other, "f1", int(self.google.fichiers["f1"]["size"])))
+        response = self.client.post("/api/recovery/drive/f1", json={"trash_original": True})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["original"], "kept_managed")
+        self.assertEqual(self.google.corbeille, [])
 
     def test_ranger_avec_la_reunion_existante_plutot_qu_en_creer_une(self):
         self._connecter()
@@ -369,13 +379,36 @@ class RecoveryApiTestCase(unittest.TestCase):
     def test_une_reunion_qui_a_deja_sa_video_garde_l_original_s_il_differe(self):
         self._connecter()
         job_id = self._reunion_deja_transcrite()
-        self.db.ouvrir_envoi_video(job_id, "", 99)
-        self.db.terminer_envoi_video(job_id, "video-mac")
+        self.db.attach_recovered_video(job_id, "video-mac", 99)
+        # A replacement announces the same size as the Drive original.
+        # It has no confirmed file and cannot justify trashing the source.
+        self.db.ouvrir_envoi_video(job_id, "replacement", int(self.google.fichiers["f1"]["size"]))
         vue = self.client.post("/api/recovery/drive/f1/attach",
                                json={"job_id": job_id, "trash_original": True}).json()
         self.assertEqual((vue["video"], vue["original"]), ("kept", "kept_different"))
         self.assertEqual(self.google.corbeille, [])
         self.assertEqual(self.db.get_job(job_id)["video_file_id"], "video-mac")
+
+    def test_an_upload_started_during_a_drive_copy_keeps_its_session_and_original(self):
+        from unittest.mock import patch
+        self._connecter()
+        copy_from = self.stockage.copy_from
+
+        def copy_while_uploading(file_id, name):
+            job_id = int(name.split("-")[1].split(".")[0])
+            self.db.ouvrir_envoi_video(job_id, "concurrent", 19)
+            return copy_from(file_id, name)
+
+        with patch.object(self.stockage, "copy_from", side_effect=copy_while_uploading):
+            response = self.client.post("/api/recovery/drive/f1", json={"trash_original": True})
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(self.google.corbeille, [])
+        self.assertEqual(self.stockage.supprimes, ["copie-f1"])
+        jobs = self.client.get("/api/jobs").json()
+        self.assertEqual(len(jobs), 1)
+        job = self.db.get_job(jobs[0]["job_id"])
+        self.assertEqual((job["video_session"], job["video_bytes"], job["video_stored_bytes"]),
+                         ("concurrent", 19, None))
 
     def test_on_ne_range_pas_avec_la_reunion_d_un_autre(self):
         self._connecter()
@@ -496,6 +529,7 @@ class OdooRecoveryTestCase(unittest.TestCase):
         fiche = self.client.get(f"/api/jobs/{vue['job_id']}/detail").json()
         self.assertEqual(fiche["status"], "recovered")
         self.assertTrue(fiche["video"]["presente"])
+        self.assertEqual(fiche["video"]["octets"], 12)
         self.assertEqual((fiche["odoo"]["model"], fiche["odoo"]["record_id"]), ("crm.lead", 640))
         self.assertEqual(list(self.stockage.fichiers.values()), [b"o" * 12])
 
@@ -529,8 +563,7 @@ class OdooRecoveryTestCase(unittest.TestCase):
         job_id = self.db.create_job(owner_id=self.moi, filename="réunion.mp4", duration_seconds=1800,
                                     model="", language="fr", context={}, chunks=[])
         self.db.set_odoo_link(job_id, model="project.project", record_id=3, message_id=None)
-        self.db.ouvrir_envoi_video(job_id, "", 4)
-        self.db.terminer_envoi_video(job_id, "deja-la")
+        self.db.attach_recovered_video(job_id, "deja-la", 4)
         vue = self.client.post("/api/recovery/odoo/11/attach", json={"job_id": job_id}).json()
         self.assertEqual(vue["video"], "kept")
         self.assertEqual(self.odoo.lus, [], "rien n'est téléchargé pour rien")

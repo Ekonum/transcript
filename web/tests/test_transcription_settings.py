@@ -1,12 +1,15 @@
 """The saved engine is a team setting with server-side authorization."""
 
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from unittest import TestCase
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from .test_api import _Client, _settings
 from app.db import Database
+from app.enqueteur import Conclusion
 from app.main import SESSION_COOKIE, create_app
 from app.openai_text import DIARIZE_MODEL, TEXT_MODEL
 from app.secrets import SecretError
@@ -131,7 +134,96 @@ class TranscriptionSettingsTest(TestCase):
             self.assertEqual(back["context_provider"], "gemini")
 
     def test_openai_is_the_default_for_context_outside_tests(self):
-        from dataclasses import replace
         self.settings = replace(self.settings, context_default="openai")
         with self.client() as client:
             self.assertEqual(client.get(self.route, headers=self.admin).json()["context_provider"], "openai")
+
+    def test_probe_fetches_the_requesting_users_agenda_during_the_audio_probe(self):
+        self.settings = replace(self.settings, context_default="openai")
+        db = Database(self.settings.db_path)
+        owner = db.user_id_for_email("member@example.test")
+        listening, calendar_started = Event(), Event()
+        meeting = {"name": "Atelier fictif", "resource_model": "project.task", "resource_id": 41}
+        record = {"model": "project.task", "id": 41, "name": "Atelier fictif"}
+
+        def listen(path, **_):
+            listening.set()
+            self.assertTrue(calendar_started.wait(4))
+            self.assertEqual(Path(path).read_bytes(), b"audio")
+            return Indices(organisations=["Atelier fictif"])
+
+        def meetings(**_):
+            calendar_started.set()
+            self.assertTrue(listening.wait(4))
+            return [meeting]
+
+        gateway = Mock(configured=True)
+        gateway.meetings.side_effect = meetings
+        gateway.resume_dossier.return_value = record
+        gateway_for_owner = Mock(return_value=gateway)
+
+        def conclude(_, *, agenda_hint, lire, **kwargs):
+            self.assertEqual(agenda_hint, {"heure_enregistrement_utc": "2026-12-01T08:30:00+00:00",
+                                          "reunions": [meeting]})
+            self.assertEqual(lire("project.task", 41), record)
+            self.assertEqual(lire("project.task", 41), record)
+            return Conclusion(dossier=record, confiance="probable")
+
+        with (self.client(database=db, odoo_factory=gateway_for_owner) as client,
+              patch("app.main.identifier", side_effect=listen),
+              patch("app.main.enqueter_confirme", side_effect=conclude)):
+            response = client.post("/api/probe", params={"moment": "2026-12-01T09:30:00+01:00"},
+                                   headers=self.member, content=b"audio")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["investigation"]["record"], record)
+        gateway.meetings.assert_called_once()
+        gateway.resume_dossier.assert_called_once_with("project.task", 41)
+        self.assertTrue(all(call.args == (owner,) for call in gateway_for_owner.call_args_list))
+
+    def test_sol_probe_retries_only_the_failed_investigation_and_records_both_models(self):
+        from app.openai_context import SOL_CONTEXT_MODEL, SolContextUnavailable
+        from cloud_transcription import CloudUsage
+
+        self.settings = replace(self.settings, context_default="openai", openai_context_sol_fast=True)
+        db = Database(self.settings.db_path)
+        gateway = Mock(configured=True)
+        record = {"model": "project.project", "id": 41, "name": "Atelier fictif"}
+        sol_text = CloudUsage(SOL_CONTEXT_MODEL, 400, 50, .004)
+        abandoned = CloudUsage(SOL_CONTEXT_MODEL, 300, 10, .002)
+        terra = CloudUsage(TEXT_MODEL, 200, 30, .001)
+        listen_session = MagicMock()
+        listen_session.__enter__.return_value = listen_session
+        listen_session.structured.return_value = ({"organisations": ["Atelier fictif"]}, sol_text)
+        hunt_session = MagicMock(usage=abandoned)
+        hunt_session.__enter__.return_value = hunt_session
+
+        def listen(path, *, structured, **_):
+            data, usage = structured("Identifie", "Atelier fictif", {})
+            return Indices(organisations=data["organisations"], usage=usage)
+
+        def hunt(_clues, **options):
+            if "investigation_factory" in options:
+                raise SolContextUnavailable("Interruption simulée.")
+            return Conclusion(dossier=record, confiance="probable", usage=terra)
+
+        with (self.client(database=db, odoo_factory=lambda _: gateway) as client,
+              patch("app.main.identifier", side_effect=listen) as identify,
+              patch("app.main.SolContextConnection", side_effect=[
+                  listen_session, hunt_session,
+              ]),
+              patch("app.main.enqueter_confirme", side_effect=hunt) as investigate):
+            response = client.post("/api/probe", headers=self.member, content=b"audio")
+            original_model = client.post("/api/jobs", headers=self.member, json=self.job_payload).json()["model"]
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["investigation"]["record"], record)
+        self.assertEqual(response.json()["cost_usd"], .007)
+        self.assertEqual(original_model, DEFAULT_CLOUD_MODEL)
+        identify.assert_called_once()
+        self.assertEqual(investigate.call_count, 2)
+        with db.connect() as conn:
+            usage = conn.execute("SELECT step, model FROM api_usage ORDER BY id").fetchall()
+        self.assertEqual([tuple(row) for row in usage], [
+            ("sonde_identification", SOL_CONTEXT_MODEL),
+            ("sonde_enquete_repli", SOL_CONTEXT_MODEL),
+            ("sonde_enquete", TEXT_MODEL),
+        ])
