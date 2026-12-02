@@ -211,11 +211,18 @@ def register_mobile_routes(
             file_id = storage().envoyer_morceau(job["video_session"], offset, body, total)
         except StockageIndisponible as exc:
             raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc), headers=tus_headers) from exc
-        db.set_video_received(job_id, offset + len(body))
+        next_offset = offset + len(body)
+        if bool(file_id) != (next_offset == total):
+            raise HTTPException(status.HTTP_502_BAD_GATEWAY,
+                                "Le stockage n’a pas confirmé le morceau attendu.",
+                                headers={**tus_headers, "Upload-Offset": str(offset)})
         if file_id:
+            # HEAD reads the final size only once the archive is committed.
             db.terminer_envoi_video(job_id, file_id)
+        else:
+            db.set_video_received(job_id, next_offset)
         return Response(status_code=status.HTTP_204_NO_CONTENT,
-                        headers={**tus_headers, "Upload-Offset": str(offset + len(body))})
+                        headers={**tus_headers, "Upload-Offset": str(next_offset)})
 
     @app.post(f"{base}/{{job_id}}/done")
     def recording_done(job_id: int, request: Request) -> dict:

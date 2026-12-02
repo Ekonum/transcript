@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
@@ -64,6 +65,7 @@ class MobileRecordingTests(unittest.TestCase):
     def test_options_announce_tus_and_its_extensions(self):
         with self.client() as client:
             r = client.options("/api/mobile/recordings")
+        self.assertEqual(r.status_code, 204)
         self.assertEqual(r.headers["Tus-Version"], "1.0.0")
         self.assertEqual(r.headers["Tus-Extension"], "creation,checksum")
 
@@ -99,6 +101,34 @@ class MobileRecordingTests(unittest.TestCase):
             r = client.patch(location, headers=headers, content=self.audio[:PIECE_ALIGNMENT])
             self.assertEqual(r.status_code, 460)
             self.assertEqual(client.head(location, headers=self.auth()).headers["Upload-Offset"], "0")
+
+    def test_final_piece_can_be_retried_until_storage_confirms_the_file(self):
+        first = self.audio[:PIECE_ALIGNMENT]
+        last = self.audio[PIECE_ALIGNMENT:]
+        with self.client() as client:
+            location = self.create(client).headers["Location"]
+            self.assertEqual(self.patch(client, location, 0, first).status_code, 204)
+            with patch.object(self.drive, "envoyer_morceau", return_value=None):
+                result = self.patch(client, location, len(first), last)
+            self.assertEqual(result.status_code, 502)
+            self.assertEqual(client.head(location, headers=self.auth()).headers["Upload-Offset"], str(len(first)))
+            self.assertEqual(client.post(location + "/done", headers=self.auth()).status_code, 409)
+
+            self.assertEqual(self.patch(client, location, len(first), last).status_code, 204)
+            self.assertEqual(client.head(location, headers=self.auth()).headers["Upload-Offset"], str(len(self.audio)))
+            receipt = client.post(location + "/done", headers=self.auth())
+            self.assertEqual(receipt.status_code, 200)
+            self.assertEqual(receipt.json()["received_bytes"], len(self.audio))
+            self.assertEqual(self.drive.fichiers["drive-1"], self.audio)
+
+    def test_early_storage_completion_cannot_confirm_a_truncated_recording(self):
+        with self.client() as client:
+            location = self.create(client).headers["Location"]
+            with patch.object(self.drive, "envoyer_morceau", return_value="incomplete-file"):
+                result = self.patch(client, location, 0, self.audio[:PIECE_ALIGNMENT])
+            self.assertEqual(result.status_code, 502)
+            self.assertEqual(client.head(location, headers=self.auth()).headers["Upload-Offset"], "0")
+            self.assertEqual(client.post(location + "/done", headers=self.auth()).status_code, 409)
 
     def test_unaligned_middle_piece_is_refused(self):
         with self.client() as client:
@@ -142,4 +172,6 @@ class MobileRecordingTests(unittest.TestCase):
 
     def test_no_mobile_routes_in_access_mode(self):
         with TestClient(create_app(_settings(Path(tempfile.mkdtemp())), database=self.db)) as client:
-            self.assertNotIn(client.options("/api/mobile/recordings").status_code, (200, 204))
+            result = client.options("/api/mobile/recordings")
+            self.assertNotIn(result.status_code, (200, 204))
+            self.assertNotIn("Tus-Version", result.headers)
