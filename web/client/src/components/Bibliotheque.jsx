@@ -201,8 +201,11 @@ export function Bibliotheque({ surOuvrir, surLancer, surVue }) {
                   `Supprimer définitivement ${total} réunion(s) ? `
                   + 'Cette fois, rien ne sera récupérable.',
                 )) return;
-                try { await api.viderCorbeille(); recharger(); }
-                catch (e) { setErreur(e.message); }
+                try {
+                  const result = await api.viderCorbeille();
+                  setErreur(result.retention_message || '');
+                  recharger();
+                } catch (e) { setErreur(e.message); }
               }}
               className="ekn-button ekn-button--danger ekn-button--compact"
             >

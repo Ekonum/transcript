@@ -61,8 +61,7 @@ services:
       # attendant » est le genre de provisoire qui reste.
       EKOVIDEO_SECRET_KEY: "${EKOVIDEO_SECRET_KEY:?clé de chiffrement requise}"
 
-      # The pilot reads verified copies. Enable new video uploads separately.
-      EKOVIDEO_GCS_VIDEO_UPLOADS: "${EKOVIDEO_GCS_VIDEO_UPLOADS:-0}"
+      # Both settings are provided after the Portal approves the archive pilot.
       EKOVIDEO_GCS_BUCKET: "${EKOVIDEO_GCS_BUCKET:-}"
       EKOVIDEO_GCS_SERVICE_ACCOUNT: "${EKOVIDEO_GCS_SERVICE_ACCOUNT:-}"
 

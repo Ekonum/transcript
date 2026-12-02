@@ -51,38 +51,45 @@ pas été redéposé : même geste.
 **Retrouver le Drive** : les humains en ont été retirés (`--retirer-humains`). Pour y revenir,
 console d'administration Workspace → Drive partagés → « transcript — stockage ».
 
-## Cloud Storage
+## Pilote Cloud Storage
 
-Le pilote nécessite un bucket privé et un compte de service dédié aux archives. Le compte Drive existant porte le nom d’affichage « transcript — stockage vidéo ». Confirmer les deux adresses complètes dans le projet. Le nom d’affichage seul ne permet pas de choisir le compte.
+Le pilote copie uniquement des réunions professionnelles explicitement choisies. Tous les nouveaux enregistrements et les récupérations Meet continuent d’arriver dans le Drive partagé. La lecture des réunions du pilote conserve la même URL dans Transcript et la même référence dans Odoo.
 
-La fédération d’identité utilise le même émetteur et le même fournisseur. Le sujet fédéré `transcript` doit avoir `roles/iam.workloadIdentityUser` sur le compte des archives. Ce compte reçoit `roles/storage.objectUser` sur le seul bucket validé. Le serveur demande un jeton de portée `devstorage.read_write` pour ce compte.
+### Demande au Portail
 
-La région, la classe et le coût doivent être validés avec le Portail avant de créer le bucket. Le script proposé configure Autoclass jusqu’à Archive, l’accès uniforme, la prévention de l’accès public et sept jours de suppression douce. Pour une autre politique, adapter d’abord la configuration du pilote.
+Valider la région, le coût et la transition de classe souhaitée pour les vidéos, puis déclarer le besoin dans `consumes.cloud_storage` du manifeste lorsque le contrat du Portail sera publié. Dans *Archives vidéo*, l’administrateur approuve la déclaration exacte. Le Portail prépare le bucket privé et lie l’identité fédérée de Transcript à un compte de service dédié, avec les seuls droits de lecture et de création d’objets. Confirmer ensuite l’accès de Transcript avec un objet fictif. [Contrat du Portail](https://github.com/Ekonum/ekonum-portail/pull/136)
 
-### Mettre en place
+Une fois l’accès approuvé et vérifié, renseigner `EKOVIDEO_GCS_BUCKET` et `EKOVIDEO_GCS_SERVICE_ACCOUNT` avec les références fournies. Le compte Drive existant porte le nom d’affichage « transcript — stockage vidéo ». Comparer les deux adresses complètes. Le serveur refuse d’emprunter le compte Drive pour Cloud Storage.
 
-Après validation du compte, du bucket, de la région et de cette politique, un administrateur peut exécuter :
+### Vérifier le lot
 
-```bash
-web/bin/provisionner_gcs.sh "$PROJECT" "$ARCHIVE_ACCOUNT" "$BUCKET" "$REGION"
-```
-
-Le script vérifie le compte dédié et la facturation. L’activer côté serveur demande les deux variables `EKOVIDEO_GCS_BUCKET` et `EKOVIDEO_GCS_SERVICE_ACCOUNT`. Une configuration qui tenterait d’emprunter le compte Drive pour Cloud Storage est refusée avant tout accès à Google.
-
-Pendant le pilote, les nouveaux enregistrements continuent d’arriver dans le Drive partagé. La lecture passe par l’URL habituelle de Transcript quel que soit le fournisseur. Les fichiers d’origine d’un Drive personnel ou tiers restent en dehors du lot. Une récupération Meet explicitement demandée continue de créer sa copie dans le Drive partagé.
-
-### Piloter une copie
-
-Identifier les numéros de réunions professionnelles validées, puis vérifier le nombre et le poids des candidates dans l’environnement Transcript. Utiliser uniquement des numéros choisis.
+Exécuter le relevé dans l’environnement Transcript autorisé. La simulation ouvre la base en lecture seule et vérifie uniquement les métadonnées des identifiants déjà rattachés à des réunions actives, hors corbeille et dont l’envoi est terminé. Elle confirme le dossier, le Drive partagé, le type vidéo, la taille et la présence d’une empreinte Drive. Les doublons sont comptés une seule fois. Le résultat affiche le nombre de références examinées, les vidéos qualifiées, leur volume et les écarts. Une panne de Drive interrompt le relevé.
 
 ```bash
 python -m web.app.migration_gcs
 python -m web.app.migration_gcs --job "$JOB_ID"
+```
+
+La qualification par métadonnées ne permet pas de décider qu’une réunion est professionnelle. Retenir les numéros du lot validé avant toute copie.
+
+### Copier et vérifier une réunion
+
+```bash
 python -m web.app.migration_gcs --apply --job "$JOB_ID"
 ```
 
-La commande sans action compte les références locales actives, complètes et hors corbeille. Avant le premier octet transféré, la copie contrôle le dossier parent dans le Drive partagé configuré, le type vidéo, la taille et la présence d’une empreinte Drive. Elle vérifie ensuite les octets et l’empreinte obtenue de Cloud Storage. Si la vidéo a été remplacée ou mise à la corbeille pendant l’opération, la référence Drive reste en place. Une copie déjà basculée est ignorée à la reprise.
+Le serveur enregistre le nom d’objet prévu avant de copier. Il vérifie la taille et l’empreinte des octets reçus par Cloud Storage. Un nouvel essai peut réutiliser la même copie vérifiée après une réponse perdue. Seule la génération précise de l’objet est rattachée à la réunion. Une modification concurrente, une mise en corbeille ou un remplacement en cours conserve la référence choisie par l’utilisateur.
 
-Vérifier sur chaque réunion pilote la lecture et le déplacement dans la vidéo, la fiche Odoo et sa note. La table `storage_migrations` conserve l’original Drive pour le retour arrière. Une purge ultérieure exige une décision distincte, des numéros de réunion explicites et une rétention minimale de sept jours. La commande vérifie l’empreinte des deux copies et les références encore utilisées avant l’effacement.
+Vérifier sur chaque réunion la lecture par plage, le déplacement dans le lecteur et la fiche Odoo avec sa note. Les fichiers d’origine d’un Drive personnel ou tiers restent en dehors du lot.
 
-Après validation du pilote, activer `EKOVIDEO_GCS_VIDEO_UPLOADS=1` pour orienter les nouvelles vidéos vers Cloud Storage. Les audios, la récupération Meet et les sessions Drive déjà ouvertes continuent d’utiliser Drive. Retirer cette option pour reprendre les dépôts vidéo dans Drive. Conserver les réglages du bucket tant que des réunions utilisent une copie Cloud Storage.
+### Revenir à Drive
+
+```bash
+python -m web.app.migration_gcs --restore-drive --job "$JOB_ID"
+```
+
+Le retour fonctionne même si le bucket est indisponible. Il vérifie le dossier, la taille et le MD5 de l’original Drive, puis remplace la référence uniquement si la réunion utilise encore la génération concernée. L’objet GCS est conservé. Relancer le retour est sans effet si la réunion est déjà restaurée. Une nouvelle copie du même contenu peut réutiliser la génération vérifiée.
+
+### Conservation et retrait
+
+Le pilote conserve les deux copies et ne dispose d’aucune commande de purge. Les opérations inachevées ou sans rattachement restent identifiables dans `storage_archive_attempts`. Les générations rattachées, les originaux Drive et la date de retour figurent dans `storage_migrations`. Même avec une lecture de nouveau assurée par Drive, la suppression définitive attend le retrait des copies pilotes par le responsable de conservation. La réunion reste visible en corbeille avec le motif. Le déploiement général attend le circuit de retrait, sa preuve et son rapprochement avec ces deux journaux.

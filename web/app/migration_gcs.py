@@ -1,131 +1,158 @@
-"""Piloter la copie des archives vidéo du Drive partagé vers Cloud Storage.
-
-Sans action, la commande compte les réunions candidates. Une copie est
-réservée aux réunions explicitement choisies avec --job. Le serveur
-vérifie leur dossier partagé, leur taille et leur signature MD5. La
-bascule conserve la référence Drive dans storage_migrations.
-"""
+"""Contrôler, copier ou restaurer une sélection de vidéos du Drive partagé."""
 
 from __future__ import annotations
 
 import argparse
+import sqlite3
 import sys
-import time
-from datetime import datetime, timedelta, timezone
-from pathlib import PurePosixPath
+from collections import defaultdict
+from dataclasses import replace
 
 from .db import Database
+from .identite import IdentiteIndisponible
 from .settings import Settings
-from .stockage import PREFIXE_GCS, StockageIndisponible, StockageMixte, stockage_depuis
+from .stockage import (
+    ArchiveExcluded, DriveStockage, StockageIndisponible, StockageMixte, is_gcs_reference, stockage_depuis,
+)
 
 
-def _go(octets: int) -> str:
-    return f"{octets / 1e9:.1f} Go"
-
-
-def plan(db: Database) -> list[dict]:
-    return db.videos_a_migrer(PREFIXE_GCS)
+def preview(db: Database, drive: DriveStockage, *, job_ids: set[int] | None = None) -> tuple[int, int, int]:
+    """Return unique references reviewed, candidates confirmed by metadata, and their bytes."""
+    sizes_by_file: dict[str, set[int]] = defaultdict(set)
+    for job in db.videos_a_migrer():
+        if job_ids is None or job["id"] in job_ids:
+            sizes_by_file[job["video_file_id"]].add(job["video_bytes"])
+    eligible, size = 0, 0
+    shared_drive = drive.managed_drive_id()
+    for file_id, sizes in sizes_by_file.items():
+        if len(sizes) != 1:
+            continue
+        expected = next(iter(sizes))
+        try:
+            drive.managed_video_metadata(file_id, expected, shared_drive)
+        except ArchiveExcluded:
+            continue
+        eligible += 1
+        size += expected
+    return len(sizes_by_file), eligible, size
 
 
 def migrate(db: Database, storage: StockageMixte, *, job_ids: set[int], out=sys.stdout) -> tuple[int, int]:
     """Copy the selected candidate meetings and return (moved, failed)."""
-    if storage.drive is None:
-        raise StockageIndisponible("Le Drive partagé est requis pour la migration.")
-    candidates = {job["id"]: job for job in plan(db)}
+    if storage.drive is None or storage.gcs is None:
+        raise StockageIndisponible("Le Drive partagé et le bucket approuvé sont requis pour la migration.")
+    shared_drive = storage.drive.managed_drive_id()
+    candidates = {job["id"]: job for job in db.videos_a_migrer()}
     moved = failed = 0
     for job_id in sorted(job_ids):
         job = candidates.get(job_id)
         if job is None:
             current = db.get_job(job_id)
-            if current and str(current.get("video_file_id") or "").startswith(PREFIXE_GCS):
-                print(f"  réunion {job_id} déjà dans Cloud Storage", file=out)
+            if current and is_gcs_reference(str(current.get("video_file_id") or "")):
+                print(f"Réunion {job_id} déjà dans Cloud Storage.", file=out)
                 continue
-            print(f"  réunion {job_id} hors du lot de vidéos disponibles", file=out)
+            print(f"Réunion {job_id} hors du lot de vidéos disponibles.", file=out)
             failed += 1
             continue
-        drive_id = str(job["video_file_id"])
-        start = time.monotonic()
+
+        drive_id = job["video_file_id"]
         try:
-            meta = storage.drive.managed_video_metadata(drive_id, job["video_bytes"])
-            extension = PurePosixPath(str(meta.get("name") or job["filename"] or "")).suffix
-            copy = storage.gcs.copier_depuis(storage.drive, drive_id, f"transcript-{job_id}{extension}",
-                                             metadata=meta)
+            meta = storage.drive.managed_video_metadata(drive_id, job["video_bytes"], shared_drive)
+            object_name = storage.gcs.migration_object(job_id, drive_id, meta["md5Checksum"])
+            previous = db.video_migration(job_id, drive_id)
+            if previous and previous["md5"] != meta["md5Checksum"]:
+                raise StockageIndisponible("L’original conservé a changé depuis le pilote.")
+            if not db.prepare_archive_copy(job, object_name):
+                raise StockageIndisponible("La réunion a changé pendant la vérification.")
+            if previous:
+                target = storage.gcs.metadonnees(previous["gcs_id"])
+                if (target.get("md5Checksum") != meta["md5Checksum"]
+                        or str(target.get("size")) != str(job["video_bytes"])):
+                    raise StockageIndisponible("La copie conservée demande une vérification.")
+            else:
+                target = storage.gcs.copier_depuis(storage.drive, drive_id, object_name, metadata=meta)
+            latest = storage.drive.managed_video_metadata(drive_id, job["video_bytes"], shared_drive)
+            if latest["md5Checksum"] != meta["md5Checksum"]:
+                raise StockageIndisponible("L’original Drive a changé pendant la copie.")
+            if db.basculer_video(job_id, drive_id, target["id"], job["video_bytes"], meta["md5Checksum"], object_name):
+                moved += 1
+            else:
+                print(f"Réunion {job_id} modifiée pendant la copie.", file=out)
+                failed += 1
         except StockageIndisponible as exc:
             failed += 1
-            print(f"  réunion {job['id']} : échec, réessayer plus tard ({exc})", file=out)
-            continue
-        if not db.basculer_video(job["id"], drive_id, copy["id"], int(copy["size"]), copy.get("md5Checksum")):
-            # The video changed while copying: the copy points at nothing.
-            storage.gcs.supprimer(copy["id"])
-            print(f"  réunion {job['id']} : vidéo changée pendant la copie, copie retirée", file=out)
-            continue
-        moved += 1
-        print(f"  réunion {job['id']} : {_go(int(copy['size']))} en {time.monotonic() - start:.0f} s", file=out)
+            print(f"Réunion {job_id} en attente. {exc}", file=out)
     return moved, failed
 
 
-def purge_drive(db: Database, storage: StockageMixte, *, job_ids: set[int], days: int = 7, out=sys.stdout) -> int:
-    """Deletes the Drive originals of videos migrated more than ``days`` ago."""
-    if days < 7:
-        raise ValueError("Le délai minimal de conservation de l’original est de sept jours.")
-    before = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
-    deleted = 0
-    for row in db.originaux_drive_a_effacer(before):
-        if row["job_id"] not in job_ids:
+def restore(db: Database, drive: DriveStockage, *, job_ids: set[int], out=sys.stdout) -> tuple[int, int]:
+    """Point back to a checked Drive original. Keep both objects throughout."""
+    shared_drive = drive.managed_drive_id()
+    restored = failed = 0
+    for job_id in sorted(job_ids):
+        job = db.get_job(job_id)
+        if not job or job["deleted_at"] or job["video_session"]:
+            failed += 1
+            continue
+        file_id = str(job["video_file_id"] or "")
+        migration = db.video_migration(job_id, file_id)
+        if not migration or migration["drive_deleted_at"] or migration["size_bytes"] != job["video_bytes"]:
+            failed += 1
             continue
         try:
-            # Verify that both the managed source and the *current* playable copy
-            # still match the migration record before dropping this fallback.
-            source = storage.drive.managed_video_metadata(row["drive_id"], row["size_bytes"])
-            target = storage.gcs.metadonnees(row["gcs_id"])
-            if (source["md5Checksum"] != row["md5"] or target.get("md5Checksum") != row["md5"]
-                    or str(target.get("size")) != str(row["size_bytes"])):
-                print(f"  réunion {row['job_id']} : original gardé, intégrité à vérifier", file=out)
+            original = drive.managed_video_metadata(migration["drive_id"], migration["size_bytes"], shared_drive)
+            if original["md5Checksum"] != migration["md5"]:
+                raise StockageIndisponible("L’empreinte de l’original a changé.")
+            if file_id == migration["drive_id"] and migration["restored_at"]:
                 continue
-            storage.drive.supprimer(row["drive_id"])
+            if not db.restore_drive_video(migration):
+                raise StockageIndisponible("La réunion a changé pendant la vérification.")
+            restored += 1
         except StockageIndisponible as exc:
-            print(f"  réunion {row['job_id']} : original gardé ({exc})", file=out)
-            continue
-        db.original_drive_efface(row["job_id"], row["drive_id"])
-        deleted += 1
-    return deleted
+            print(f"Réunion {job_id} en attente. {exc}", file=out)
+            failed += 1
+    return restored, failed
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="python -m web.app.migration_gcs", description=__doc__.split("\n")[0])
+    parser = argparse.ArgumentParser(prog="python -m web.app.migration_gcs", description=__doc__)
     action = parser.add_mutually_exclusive_group()
-    action.add_argument("--apply", action="store_true", help="copy and switch (otherwise: dry run)")
+    action.add_argument("--apply", action="store_true", help="copier et basculer les réunions choisies")
+    action.add_argument("--restore-drive", action="store_true", help="restaurer la lecture depuis Drive")
     parser.add_argument("--job", type=int, action="append", default=[], help="réunion validée (répétable)")
-    action.add_argument("--purge-drive", action="store_true", help="delete migrated Drive originals")
-    parser.add_argument("--days", type=int, default=7, help="purge only originals migrated this long ago")
     args = parser.parse_args(argv)
-    if (args.apply or args.purge_drive) and not args.job:
-        parser.error("--apply et --purge-drive nécessitent au moins une réunion validée avec --job")
-    if any(job_id <= 0 for job_id in args.job) or args.days < 7:
-        parser.error("le numéro de réunion doit être positif et le délai d’au moins sept jours")
+    writing = args.apply or args.restore_drive
+    if writing and not args.job:
+        parser.error("une modification nécessite au moins une réunion validée avec --job")
+    if any(job_id <= 0 for job_id in args.job):
+        parser.error("les numéros de réunion doivent être positifs")
     selected = set(args.job)
 
     config = Settings.from_env()
-    if not config.gcs_bucket:
-        print("EKOVIDEO_GCS_BUCKET n'est pas configuré : rien à migrer vers.", file=sys.stderr)
+    # Inventory and rollback require only the Drive reader, even if GCS is down.
+    if args.apply and not config.gcs_bucket:
+        parser.error("le bucket Cloud Storage est requis pour --apply")
+    db = Database(config.db_path, read_only=not writing)
+    try:
+        if args.apply:
+            storage = stockage_depuis(config)
+            assert isinstance(storage, StockageMixte)
+            moved, failed = migrate(db, storage, job_ids=selected)
+            print(f"{moved} réunion(s) basculée(s), {failed} en attente.")
+        else:
+            drive = stockage_depuis(replace(config, gcs_bucket=""))
+            assert isinstance(drive, DriveStockage)
+            if args.restore_drive:
+                restored, failed = restore(db, drive, job_ids=selected)
+                print(f"{restored} réunion(s) restaurée(s), {failed} en attente.")
+            else:
+                checked, eligible, size = preview(db, drive, job_ids=selected if selected else None)
+                print(f"{checked} référence(s) Drive examinée(s), {eligible} vidéo(s) candidate(s) "
+                      f"après vérification des métadonnées ({size} octets), {checked - eligible} à écarter ou revoir.")
+                return 0
+    except (StockageIndisponible, IdentiteIndisponible, sqlite3.Error) as exc:
+        print(f"Vérification interrompue. {exc}", file=sys.stderr)
         return 2
-    db = Database(config.db_path)
-    storage = stockage_depuis(config)
-    assert isinstance(storage, StockageMixte)
-
-    if args.purge_drive:
-        print(f"{purge_drive(db, storage, job_ids=selected, days=args.days)} original(aux) Drive effacé(s).")
-        return 0
-    todo = plan(db)
-    if selected:
-        todo = [job for job in todo if job["id"] in selected]
-    total = sum(int(j["video_bytes"] or 0) for j in todo)
-    print(f"{len(todo)} vidéo(s) dans Drive, {_go(total)}.")
-    if not args.apply:
-        print("Simulation. Pour copier une réunion validée, utiliser --apply --job NUMERO.")
-        return 0
-    moved, failed = migrate(db, storage, job_ids=selected)
-    print(f"{moved} migrée(s), {failed} en échec.")
     return 1 if failed else 0
 
 

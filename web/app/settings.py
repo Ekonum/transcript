@@ -138,10 +138,9 @@ class Settings:
     keycloak_link_legacy: bool = False
     # The phone app's Keycloak client: accepted on /api/mobile/* only.
     keycloak_device_party: str = "ekonum-device"
-    # Archive pilot and independent opt-in for future video uploads.
+    # Dedicated identity for the archive pilot.
     gcs_bucket: str = ""
     gcs_service_account: str = ""
-    gcs_video_uploads: bool = False
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -200,7 +199,6 @@ class Settings:
             gcp_cle=Path(os.environ.get("EKOVIDEO_GCP_CLE", state / "identite-google.pem")),
             video_dossier=os.environ.get("EKOVIDEO_VIDEO_DOSSIER", "").strip(),
             gcs_bucket=os.environ.get("EKOVIDEO_GCS_BUCKET", "").strip(),
-            gcs_video_uploads=_flag("EKOVIDEO_GCS_VIDEO_UPLOADS"),
             gcs_service_account=os.environ.get("EKOVIDEO_GCS_SERVICE_ACCOUNT", "").strip(),
             google_client_id=os.environ.get("EKOVIDEO_GOOGLE_CLIENT_ID", "").strip(),
             google_domain=os.environ.get("EKOVIDEO_GOOGLE_DOMAIN", "ekonum.fr").strip(),
