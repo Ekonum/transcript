@@ -110,7 +110,9 @@ class VerificationTests(unittest.TestCase):
         with patch("urllib.request.build_opener") as build:
             build.return_value.open.return_value = io.BytesIO(json.dumps({"keys": [public]}).encode())
             self.assertEqual(verifier.identity_from_token(token), identity())
-            self.assertEqual(build.return_value.open.call_args.args[0].full_url, verifier.jwks_url)
+            request = build.return_value.open.call_args.args[0]
+            self.assertEqual(request.full_url, verifier.jwks_url)
+            self.assertEqual(request.get_header("User-agent"), "EkoVideoWeb/1.0 (+https://ekonum.fr)")
             self.assertEqual(build.return_value.open.call_count, 1)
 
 
