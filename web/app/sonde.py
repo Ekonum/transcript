@@ -16,6 +16,7 @@ import json
 from pathlib import Path
 
 from dataclasses import dataclass, field
+from time import perf_counter
 from typing import Any, Callable
 
 from cloud_transcription import (
@@ -140,9 +141,11 @@ def identifier(
     langue: str = "français",
     opener: Callable[..., Any] | None = None,
     structured: Callable[[str, str, dict], tuple[dict, CloudUsage]] | None = None,
+    record_usage: Callable[[str, CloudUsage, float], None] | None = None,
 ) -> Indices:
     """Écoute la fenêtre et rend les indices. Lève en cas d'échec —
     l'appelant décide si la sonde est bloquante (elle ne l'est pas)."""
+    started = perf_counter()
     if model_id == TEXT_MODEL:
         # Browser uploads constant-bitrate mono MP3 at 64 kbit/s.
         seconds = min(FENETRE_SECONDES, Path(audio).stat().st_size / 8000)
@@ -151,11 +154,17 @@ def identifier(
             context=CloudPromptContext(language="fr" if langue == "français" else "",
                                        chunk_duration_seconds=seconds),
         )
+        if record_usage:
+            # The audio call is billable even when the subsequent text call fails.
+            record_usage("sonde_ecoute", raw.usage, perf_counter() - started)
         analyze = structured or OpenAITextClient(api_key, opener=opener).structured
+        started = perf_counter()
         data, usage = analyze(
             PROMPT.format(langue=langue) + "\nAnalyse le relevé de l’extrait ci-dessous.",
             " ".join(s["text"] for s in raw.segments), SCHEMA,
         )
+        if record_usage:
+            record_usage("sonde_identification", usage, perf_counter() - started)
         usage.add(raw.usage)
         return _indices(data, usage)
     client = GeminiClient(api_key, opener=opener)
@@ -171,7 +180,10 @@ def identifier(
         )
     finally:
         client.delete_file(fichier)
-    return _lire(brut, model_id=model_id)
+    result = _lire(brut, model_id=model_id)
+    if record_usage:
+        record_usage("sonde_identification", result.usage, perf_counter() - started)
+    return result
 
 
 def _lire(payload: dict, *, model_id: str) -> Indices:

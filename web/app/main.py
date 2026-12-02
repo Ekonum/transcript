@@ -1936,7 +1936,7 @@ def create_app(
 
     @app.post("/api/probe")
     async def sonder(
-        request: Request, moment: str = "", owner_id: int = Depends(current_user)
+        request: Request, response: Response, moment: str = "", owner_id: int = Depends(current_user)
     ) -> dict:
         """Écoute le début d'un enregistrement et propose un dossier.
 
@@ -1945,6 +1945,7 @@ def create_app(
         vraie transcription. La sonde n'écrit rien dans Odoo : elle
         propose, c'est tout.
         """
+        started = time.perf_counter()
         corps = await request.body()
         if not corps:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "Fenêtre audio vide.")
@@ -1960,6 +1961,18 @@ def create_app(
         investigation_model = TEXT_MODEL if openai_context else MODELE_ENQUETE
         instant = _instant(moment) if openai_context else None
         agenda_hint = None
+        timings = {}
+
+        def record_probe_usage(step, usage, seconds):
+            timings[step] = seconds
+            db.add_api_usage(job_id=None, provider=context_provider, step=step, **usage.to_dict())
+
+        def fetch_agenda():
+            agenda_start = time.perf_counter()
+            agenda = _agenda_enquete(owner_id, instant)
+            timings["agenda"] = time.perf_counter() - agenda_start
+            return agenda
+
         try:
             with TemporaryDirectory(prefix="sonde-", dir=config.chunk_dir) as folder:
                 chemin = Path(folder) / f"audio{CHUNK_SUFFIX}"
@@ -1981,35 +1994,28 @@ def create_app(
                     options = {"model_id": TEXT_MODEL} if openai_context else {}
                     if openai_context and config.openai_context_sol_fast:
                         options["structured"] = analyze
-                    return identifier(str(chemin), api_key=api_key, **options), retry_cost
+                    return identifier(str(chemin), api_key=api_key, record_usage=record_probe_usage,
+                                      **options), retry_cost
 
                 if instant is None:
                     indices, listen_retry_cost = await asyncio.to_thread(listen)
                 else:
                     (indices, listen_retry_cost), agenda_hint = await asyncio.gather(
                         asyncio.to_thread(listen),
-                        asyncio.to_thread(_agenda_enquete, owner_id, instant),
+                        asyncio.to_thread(fetch_agenda),
                     )
         except (CloudTranscriptionError, SecretError) as exc:
             log.warning("sonde en échec : %s", exc)
             raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc)) from exc
 
-        db.add_api_usage(
-            job_id=None,
-            provider=context_provider,
-            model=indices.usage.model,
-            step="sonde_identification",
-            input_tokens=indices.usage.input_tokens,
-            output_tokens=indices.usage.output_tokens,
-            cost_usd=indices.usage.cost_usd,
-        )
-
         # L'enquête coûte du jugement, pas de l'audio : on la mène dans
         # un fil pour ne pas bloquer la boucle d'événements pendant ses
         # allers-retours avec Odoo.
+        investigation_start = time.perf_counter()
         enquete = await asyncio.to_thread(
             _enqueter, owner_id, indices, moment, openai_context=openai_context, agenda_hint=agenda_hint,
         )
+        timings["enquete"] = time.perf_counter() - investigation_start
         db.add_api_usage(
             job_id=None,
             provider=context_provider,
@@ -2023,10 +2029,12 @@ def create_app(
         if enquete.dossier:
             candidates = [enquete.dossier, *enquete.autres]
         else:
+            search_start = time.perf_counter()
             candidates = await asyncio.to_thread(
                 _candidats, owner_id, indices.groupes_de_recherche(config.sonde_ignore),
             )
-        return {
+            timings["recherche_directe"] = time.perf_counter() - search_start
+        result = {
             "clues": indices.to_dict(),
             # Guider la recherche n'a de sens qu'avec une clé Odoo : sans
             # elle, l'interface ne le propose pas.
@@ -2048,6 +2056,11 @@ def create_app(
             # doit coûter un clic, pas une nouvelle enquête.
             "candidates": candidates,
         }
+        timings["total"] = time.perf_counter() - started
+        response.headers["Server-Timing"] = ", ".join(
+            f"{name};dur={seconds * 1000:.1f}" for name, seconds in timings.items()
+        )
+        return result
 
     @app.post("/api/odoo/investigate")
     async def guided_investigation(

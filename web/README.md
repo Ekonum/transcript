@@ -293,6 +293,23 @@ bout sans humain. Même origine, derrière Access comme le reste.
 | `EKOVIDEO_MONTHLY_BUDGET_USD` | Plafond d'équipe (défaut 32, soit ~30 €) |
 | `EKOVIDEO_ODOO_URL` / `_DB` / `_LOGIN` | Odoo — facultatif ; absent, l'enrichissement se tait |
 
+### Mesurer la recherche du dossier Odoo
+
+Sur une réponse réussie de `POST /api/probe`, l’en-tête `Server-Timing`
+donne en millisecondes la durée totale côté serveur et celle de chaque étape
+effectuée. `sonde_ecoute` mesure la reconnaissance vocale OpenAI,
+`sonde_identification` la recherche des noms et des sujets, et `enquete`
+la recherche du dossier. Avec Gemini, une seule requête écoute l’extrait et
+identifie les sujets. L’agenda peut être lu pendant l’écoute et la recherche
+directe intervient si l’enquête ne propose aucun dossier. Pour mesurer le
+délai ressenti, chronométrer aussi l’encodage local, l’envoi et l’affichage.
+
+Le journal `api_usage` attribue l’écoute OpenAI et l’identification à leurs
+modèles respectifs, y compris si l’écoute aboutit puis que le texte échoue.
+Dans les données antérieures à cette séparation, `sonde_identification`
+regroupe les deux coûts. La réponse de la sonde indique toujours leur somme
+avec l’enquête et les reprises mesurées.
+
 ### Comparer les transcriptions avant activation
 
 Sur une instance d’essai, vérifier que l’identité du service peut lire la clé du projet. Activer les deux options et recréer le conteneur. Utiliser le même audio et le même contexte disponible avant la réunion pour les deux fournisseurs. Laisser le dépôt Odoo désactivé pendant la comparaison. Le navigateur envoie les fenêtres audio et, pour OpenAI, un indice de hauteur de voix par demi-seconde. Les indices aident à séparer deux interlocuteurs partageant un téléphone.
