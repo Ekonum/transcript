@@ -401,6 +401,24 @@ class RecoveryApiTestCase(unittest.TestCase):
         self.assertEqual((job["video_session"], job["video_bytes"], job["video_stored_bytes"]),
                          ("concurrent", 19, None))
 
+    def test_failed_drive_import_preserves_a_concurrent_upload(self):
+        from unittest.mock import patch
+        from app.stockage import StockageIndisponible
+        self._connecter()
+
+        def copy_failure(_file_id, name):
+            job_id = int(name.split("-")[1].split(".")[0])
+            self.db.ouvrir_envoi_video(job_id, "concurrent", 19)
+            raise StockageIndisponible("Copie interrompue.")
+
+        with patch.object(self.stockage, "copy_from", side_effect=copy_failure):
+            response = self.client.post("/api/recovery/drive/f1", json={"trash_original": True})
+        self.assertEqual(response.status_code, 502)
+        jobs = self.client.get("/api/jobs").json()
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(self.db.get_job(jobs[0]["job_id"])["video_session"], "concurrent")
+        self.assertEqual(self.google.corbeille, [])
+
     def test_on_ne_range_pas_avec_la_reunion_d_un_autre(self):
         self._connecter()
         autre = self._reunion_deja_transcrite(owner_id=self.db.user_id_for_email("luka@ekonum.fr"))

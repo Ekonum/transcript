@@ -100,7 +100,9 @@ export const api = {
   macImport: (file) => call('POST', '/api/recovery/mac/import', { file }),
   macAttach: (file, jobId) => call('POST', '/api/recovery/mac/attach', { file, job_id: jobId }),
   macDone: (file, jobId) => call('POST', '/api/recovery/mac/done', { file, job_id: jobId }),
-  macAbandon: (file, jobId) => call('POST', '/api/recovery/mac/abandon', { file, job_id: jobId }),
+  macAbandon: (file, jobId, uploadId) => call('POST', '/api/recovery/mac/abandon', {
+    file, job_id: jobId, upload_id: uploadId,
+  }),
   odooMeetings: () => call('GET', '/api/odoo/meetings'),
   odooContext: (model, id) =>
     call('GET', `/api/odoo/context?model=${encodeURIComponent(model)}&record_id=${id}`),

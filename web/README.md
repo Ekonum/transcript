@@ -223,6 +223,12 @@ Pour un remplacement commencé avant cette distinction, la taille de l’ancienn
 archive peut rester inconnue. La prochaine lecture la retrouve dans les
 en-têtes du fichier. Ouvrir la bibliothèque ne déclenche aucune lecture.
 
+Après une erreur d’import depuis le Mac, le navigateur peut retirer le
+brouillon du même envoi tant que le serveur n’a transmis aucun octet au
+stockage. Dès que le premier morceau part, la réunion reste disponible pour
+un nouvel essai, y compris si le reçu tarde à arriver. Un onglet ancien
+qui ne fournit pas l’identifiant d’envoi laisse également le brouillon en place.
+
 Un onglet ouvert avant un déploiement peut encore référencer un ancien
 worker. Le signal de démarrage du module distingue ce cas d'une erreur
 de fichier : un échec avant ce signal affiche « Recharger la page », sans
