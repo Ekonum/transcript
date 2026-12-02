@@ -285,6 +285,7 @@ bout sans humain. Même origine, derrière Access comme le reste.
 | `EKONUM_TOKEN` | Ancien jeton statique du broker, utilisé tant que `EKONUM_CLIENT_SECRET` est absent |
 | `EKONUM_BROKER` | URL de base du broker (convention du parc ; `EKONUM_BROKER_URL` surcharge l'URL complète) |
 | `EKONUM_BROKER_ITEM` / `EKONUM_BROKER_FIELD` | Élément du coffre à lire (défaut « transcript - API Google Gemini » / « Clé API ») |
+| `EKOVIDEO_GEMINI_KEY_SOURCE` | `vault` lit la fiche Gemini dédiée. `portal` exige l’accord IA de Transcript. Le défaut est `vault`. |
 | `EKOVIDEO_OPENAI_CONTEXT` | À `1`, la sonde, la recherche guidée de dossier et la relecture manuelle passent par OpenAI. Défaut `0`. |
 | `EKOVIDEO_OPENAI_TRANSCRIPTION` | À `1`, le navigateur utilise le parcours OpenAI pour les nouveaux traitements. Défaut `0` (Gemini). |
 | `EKOVIDEO_TRANSCRIPTION_ADMINS` | Comptes qui peuvent choisir le moteur dans « Mon compte ». Liste séparée par des virgules, vide par défaut. Format `access:adresse-verifiee` (adresse en minuscules) ou `keycloak:sub` (identifiant du compte dans l’issuer configuré). |
@@ -326,15 +327,33 @@ atteint le conteneur directement. C'est le modèle de sync-hub.
 
 ## Clé Gemini
 
-Une clé d'équipe partagée, lue **une fois** au démarrage via le broker et
-gardée en cache (relecture seulement sur 401) : le broker est contingenté
-à 30 requêtes/min et ~12 secrets distincts par quart d'heure. Il faut un
-`User-Agent` réel, sans quoi Cloudflare renvoie 1010, et le conteneur doit
-avoir rejoint le réseau Docker externe `ekonum-broker`.
+Le manifeste demande Gemini pour Transcript avec un plafond de 30 EUR par mois.
+Le mode `vault` lit la fiche dédiée « transcript - API Google Gemini ». Le mode
+`portal` demande `ai:transcript:gemini` au broker avec les identifiants de
+service Keycloak de `transcript`. Il vérifie l’accord et la base Google
+`https://generativelanguage.googleapis.com/v1beta`. La remise est conservée en
+mémoire cinq minutes. Un refus lors du renouvellement bloque les nouveaux appels.
+L'attribution par réunion reste consultable dans `api_usage`.
 
-Pas de clé par utilisateur : le broker est en lecture seule côté
-application. L'attribution des coûts reste fine malgré la clé partagée,
-via `api_usage` joint à `jobs.owner_id`.
+### Activer la remise par le Portail
+
+1. Après publication du manifeste, vérifier dans la page IA du Portail la
+   demande Gemini de Transcript, le budget de 30 EUR et l’accès au broker.
+   Attendre que le broker confirme l’accord actif et le plafond Google pour
+   le projet dédié. Le plafond en dollars estimé par Transcript est distinct.
+2. Depuis le conteneur Transcript servant cette version, lancer
+   `python web/bin/check_gemini_grant.py` avec son environnement habituel.
+   Ce contrôle utilise le compte de service de l’application et demande le
+   catalogue des modèles à Google. Il affiche uniquement le résultat et
+   fonctionne pendant que les transcriptions continuent avec `vault`.
+3. Après ce succès, programmer le redémarrage du service en dehors des
+   traitements en cours avec `EKOVIDEO_GEMINI_KEY_SOURCE=portal`. Vérifier
+   `/readyz`, puis transcrire un court extrait de test et vérifier le résultat.
+   Une réponse 404 du broker indique que l’accord ne peut pas être remis à
+   l’application. Revoir la décision et l’état du projet dans le Portail.
+4. Si un retour est nécessaire, sélectionner explicitement `vault` et
+   recréer le conteneur après confirmation que la fiche dédiée est encore
+   autorisée et fonctionnelle.
 
 ## Jetons d'API
 

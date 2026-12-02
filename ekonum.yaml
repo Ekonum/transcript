@@ -32,6 +32,10 @@ auth:
     redirect_uris: [https://transcript.ekonum.fr/oidc/callback]
 
 consumes:
+  ai:
+    - provider: gemini
+      justification: Transcrire les enregistrements de réunions traités par Transcript.
+      monthly_budget: { amount: 30, currency: EUR }
   odoo:                           # clé API personnelle de chacun (web/app/odoo.py, chatter.py)
     - crm.lead
     - sale.order

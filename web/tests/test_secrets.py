@@ -6,8 +6,15 @@ import json
 import unittest
 import urllib.error
 import urllib.parse
+import urllib.request
+from email.message import Message
+from unittest.mock import patch
+from urllib.response import addinfourl
 
-from app.secrets import BrokerAuth, GeminiKey, SecretError
+from app.secrets import BrokerAuth, GEMINI_GRANT, GeminiGrantKey, GeminiKey, SecretError
+
+
+_GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
 
 
 class _Response(io.BytesIO):
@@ -108,6 +115,99 @@ class BrokerAuthTest(unittest.TestCase):
         net = FakeNet(keycloak_status=401)
         with self.assertRaisesRegex(SecretError, "EKONUM_CLIENT_SECRET"):
             _auth(net).bearer()
+
+
+class GrantNet(FakeNet):
+    """Only Keycloak and the one broker handoff are reachable in this fixture."""
+
+    def __init__(self):
+        super().__init__()
+        self.payload = {"grant_id": GEMINI_GRANT, "base_url": _GEMINI_BASE, "api_key": "test-key"}
+        self.responses = []
+
+    def __call__(self, request, timeout=None):
+        if request.full_url.endswith("/token"):
+            return super().__call__(request, timeout)
+        if request.full_url != "https://broker.test/v1/ai/key":
+            raise AssertionError("Unexpected broker endpoint")
+        self.broker_calls.append((request.get_method(), json.loads(request.data),
+                                  request.get_header("Authorization")))
+        if self.responses:
+            code = self.responses.pop(0)
+            raise urllib.error.HTTPError(request.full_url, code, "test refusal", {}, None)
+        return _Response(json.dumps(self.payload).encode())
+
+
+class GeminiGrantTest(unittest.TestCase):
+    def setUp(self):
+        self.net = GrantNet()
+        self.clock = Clock()
+
+    def key(self, **auth_kwargs):
+        return GeminiGrantKey(url="https://broker.test/v1/secret", auth=_auth(self.net, **auth_kwargs),
+                              opener=self.net, clock=self.clock)
+
+    def test_strict_contract_and_cached_key_expire(self):
+        key = self.key()
+        self.assertEqual(key.get(), "test-key")
+        self.assertEqual(key.get(), "test-key")
+        self.assertEqual(self.net.broker_calls, [("POST", {"grant_id": GEMINI_GRANT}, "Bearer kc-1")])
+        self.clock.now += 300
+        self.net.responses.append(404)
+        with self.assertRaisesRegex(SecretError, "404"):
+            key.get()
+        self.net.payload["api_key"] = "rotated-test-key"
+        self.assertEqual(key.get(), "rotated-test-key")
+
+    def test_requires_the_service_identity_even_with_a_legacy_token(self):
+        for kwargs in ({"client_id": "another-app"}, {"client_secret": "", "static_token": "fixture"}):
+            with self.subTest(kwargs=list(kwargs)), self.assertRaisesRegex(SecretError, "identité de service"):
+                self.key(**kwargs).get()
+        self.assertEqual(self.net.token_calls, [])
+        self.assertEqual(self.net.broker_calls, [])
+
+    def test_refused_grant_never_uses_a_vault_item(self):
+        self.net.responses = [401, 403]
+        with self.assertRaisesRegex(SecretError, "403"):
+            self.key(static_token="unused").get()
+        self.assertEqual(self.net.broker_calls,
+                         [("POST", {"grant_id": GEMINI_GRANT}, f"Bearer kc-{i}") for i in (1, 2)])
+
+    def test_wrong_grant_destination_or_malformed_key_are_not_handed_over(self):
+        for field, value in (("grant_id", "ai:another:gemini"), ("api_key", []), ("api_key", "test\rkey"),
+                             ("base_url", _GEMINI_BASE + "?key=sensitive-example"),
+                             ("base_url", "https://another.test/v1beta")):
+            with self.subTest(field=field), patch.dict(self.net.payload, {field: value}):
+                with self.assertRaises(SecretError) as caught:
+                    self.key().get()
+                self.assertNotIn("sensitive-example", str(caught.exception))
+                self.assertNotIn("test-key", str(caught.exception))
+
+    def test_broker_location_requires_internal_transport_or_https(self):
+        for url in ("http://external.test/v1/secret", "https://broker.test/v1/other",
+                    "https://account@broker.test/v1/secret", "https://broker.test/v1/secret?query"):
+            with self.subTest(url=url), self.assertRaises(SecretError):
+                GeminiGrantKey(url=url, auth=_auth(self.net))
+        GeminiGrantKey(url="http://ekonum-secret-broker:8710/v1/secret", auth=_auth(self.net))
+
+    def test_identity_and_grant_exchanges_refuse_redirects(self):
+        reached = []
+
+        def redirect(_handler, request):
+            reached.append(request.host)
+            headers = Message()
+            headers["Location"] = "https://another.test/redirect"
+            response = addinfourl(io.BytesIO(b""), headers, request.full_url, 302)
+            response.msg = "Found"
+            return response
+
+        auth = BrokerAuth(client_id="transcript", client_secret="fixture", token_url="https://id.test/token")
+        key = GeminiGrantKey(url="https://broker.test/v1/secret", auth=_auth(self.net))
+        with patch.object(urllib.request.HTTPSHandler, "https_open", redirect):
+            for operation in (auth.bearer, key.get):
+                with self.assertRaisesRegex(SecretError, "302"):
+                    operation()
+        self.assertEqual(reached, ["id.test", "broker.test"])
 
 
 if __name__ == "__main__":

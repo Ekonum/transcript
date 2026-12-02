@@ -139,6 +139,7 @@ class Settings:
     keycloak_link_legacy: bool = False
     # The phone app's Keycloak client: accepted on /api/mobile/* only.
     keycloak_device_party: str = "ekonum-device"
+    gemini_key_source: str = "vault"
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -174,6 +175,7 @@ class Settings:
             access_team_domain=team,
             access_aud=os.environ.get("EKOVIDEO_ACCESS_AUD", "").strip(),
             broker_url=_broker_url(),
+            gemini_key_source=os.environ.get("EKOVIDEO_GEMINI_KEY_SOURCE", "vault").strip(),
             broker_token=os.environ.get("EKONUM_TOKEN", "").strip(),
             broker_client_id=os.environ.get("EKONUM_CLIENT_ID", "transcript").strip(),
             broker_client_secret=os.environ.get("EKONUM_CLIENT_SECRET", "").strip(),
@@ -227,5 +229,5 @@ class Settings:
             ),
             dev_mode=dev,
             dev_user_email=os.environ.get("EKOVIDEO_DEV_USER", "dev@ekonum.fr").strip(),
-            dev_api_key=os.environ.get("GEMINI_API_KEY", "").strip(),
+            dev_api_key=os.environ.get("GEMINI_API_KEY", "").strip() if dev else "",
         )

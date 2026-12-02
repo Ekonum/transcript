@@ -21,7 +21,10 @@ import tempfile
 import unittest
 import urllib.error
 import urllib.request
+from email.message import Message
 from pathlib import Path
+from unittest.mock import patch
+from urllib.response import addinfourl
 
 from cloud_transcription import (
     GeminiProvider,
@@ -34,6 +37,7 @@ from cloud_transcription import (
     CloudChunkResult,
     CloudUsage,
     DEFAULT_CLOUD_MODEL,
+    GEMINI_API_BASE,
     GeminiClient,
     build_cloud_audio_cmd,
     build_cloud_prompt,
@@ -472,6 +476,39 @@ class ResumableUploadTest(unittest.TestCase):
     def _client(self, opener):
         return GeminiClient("test-key", opener=opener)
 
+    def test_session_must_stay_at_the_google_origin(self):
+        def unexpected(*args, **kwargs):
+            self.fail("A request left the declared origin")
+
+        with self.assertRaisesRegex(CloudTranscriptionError, "Destination Gemini"):
+            self._client(unexpected)._push_upload("https://other.test/upload", b"audio", "audio/mp3")
+
+    def test_google_redirect_is_never_followed(self):
+        sent = []
+
+        def redirect(_handler, request):
+            sent.append(request.host)
+            headers = Message()
+            headers["Location"] = "https://another.test/redirect"
+            response = addinfourl(io.BytesIO(b""), headers, request.full_url, 302)
+            response.msg = "Found"
+            return response
+
+        with patch.object(urllib.request.HTTPSHandler, "https_open", redirect), self.assertRaisesRegex(
+                CloudTranscriptionError, "Redirection"):
+            GeminiClient("test-key").check_access()
+        self.assertEqual(sent, ["generativelanguage.googleapis.com"])
+
+    def test_refused_key_is_never_echoed_in_google_errors(self):
+        def refused(request, timeout=None):
+            body = io.BytesIO(b'{"error":{"message":"credential test-key refused"}}')
+            raise urllib.error.HTTPError(request.full_url, 403, "Forbidden", {}, body)
+
+        with self.assertRaises(CloudTranscriptionError) as caught:
+            self._client(refused).check_access()
+        self.assertNotIn("test-key", str(caught.exception))
+        self.assertEqual(caught.exception.code, "cloud_auth")
+
     def test_envoi_par_tranches_et_finalisation_sur_la_derniere(self):
         from cloud_transcription import _UPLOAD_SLICE_BYTES
 
@@ -488,7 +525,7 @@ class ResumableUploadTest(unittest.TestCase):
             return self._Response(b'{"file": {"uri": "u", "name": "files/x"}}')
 
         payload = b"x" * (_UPLOAD_SLICE_BYTES + 1000)
-        body = self._client(opener)._push_upload("https://upload", payload, "audio/mp3")
+        body = self._client(opener)._push_upload(GEMINI_API_BASE + "/upload", payload, "audio/mp3")
 
         self.assertEqual(body["file"]["uri"], "u")
         self.assertEqual([s[0] for s in seen], ["0", str(_UPLOAD_SLICE_BYTES)])
@@ -514,7 +551,7 @@ class ResumableUploadTest(unittest.TestCase):
 
         slept = []
         body = self._client(opener)._push_upload(
-            "https://upload", b"y" * 1000, "audio/mp3", sleeper=slept.append
+            GEMINI_API_BASE + "/upload", b"y" * 1000, "audio/mp3", sleeper=slept.append
         )
 
         self.assertEqual(body["file"]["uri"], "u")
@@ -526,10 +563,10 @@ class ResumableUploadTest(unittest.TestCase):
         import urllib.error
 
         def opener(request, timeout=0):
-            raise urllib.error.HTTPError("https://upload", 401, "Unauthorized", {}, None)
+            raise urllib.error.HTTPError(GEMINI_API_BASE + "/upload", 401, "Unauthorized", {}, None)
 
         with self.assertRaises(CloudTranscriptionError) as ctx:
-            self._client(opener)._push_upload("https://upload", b"z" * 10, "audio/mp3")
+            self._client(opener)._push_upload(GEMINI_API_BASE + "/upload", b"z" * 10, "audio/mp3")
         self.assertFalse(ctx.exception.retryable)
 
 
