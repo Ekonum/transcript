@@ -46,6 +46,8 @@ services:
       EKONUM_BROKER: "http://ekonum-secret-broker:8710"
       EKONUM_BROKER_ITEM: "${EKONUM_BROKER_ITEM:-transcript - API Google Gemini}"
       EKONUM_BROKER_FIELD: "Clé API"
+      # Switch to "portal" explicitly after the Gemini grant is active.
+      EKOVIDEO_GEMINI_KEY_SOURCE: "${EKOVIDEO_GEMINI_KEY_SOURCE:-vault}"
 
       # Activate only after comparing representative recordings with Gemini.
       EKOVIDEO_OPENAI_TRANSCRIPTION: "${EKOVIDEO_OPENAI_TRANSCRIPTION:-0}"

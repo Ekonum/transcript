@@ -68,7 +68,7 @@ from . import dashboard
 from .db import Database
 from .fx import EuroRate
 from .odoo import OdooGateway, OdooUnavailable
-from .secrets import BrokerAuth, GeminiKey, SecretError
+from .secrets import BrokerAuth, GeminiGrantKey, GeminiKey, SecretError
 from .identite import IdentiteGoogle
 from .recovery import register_recovery_routes
 from .stockage import MORCEAU, PORTEE as PORTEE_DRIVE, DriveStockage, StockageIndisponible
@@ -336,19 +336,15 @@ def create_app(
     config = settings or Settings.from_env()
     db = database or Database(config.db_path)
     # One broker identity for every vault read: Gemini key, Google client.
-    broker_auth = BrokerAuth(
-        static_token=config.broker_token,
-        client_id=config.broker_client_id,
-        client_secret=config.broker_client_secret,
-        token_url=config.broker_token_url,
-    )
-    keys = gemini_key or GeminiKey(
-        url=config.broker_url,
-        auth=broker_auth,
-        item=config.broker_item,
-        field=config.broker_field,
-        static_key=config.dev_api_key,
-    )
+    broker_auth = BrokerAuth.from_settings(config)
+    if config.gemini_key_source == "portal":
+        keys = gemini_key or GeminiGrantKey(url=config.broker_url, auth=broker_auth)
+    elif config.gemini_key_source == "vault":
+        keys = gemini_key or GeminiKey(url=config.broker_url, auth=broker_auth,
+                                      item=config.broker_item, field=config.broker_field,
+                                      static_key=config.dev_api_key if config.dev_mode else "")
+    else:
+        raise RuntimeError("EKOVIDEO_GEMINI_KEY_SOURCE doit valoir vault ou portal.")
     openai_keys = openai_key or GeminiKey(
         url=config.broker_url, auth=broker_auth, item=config.openai_item,
         field="Clé API", static_key=config.dev_openai_key,
