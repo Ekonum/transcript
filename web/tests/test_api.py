@@ -956,8 +956,9 @@ class SondeTestCase(_Fixture):
         )
         self.sondes: list[str] = []
 
-        def fausse_sonde(chemin, **_):
+        def fausse_sonde(chemin, *, record_usage, **_):
             self.sondes.append(chemin)
+            record_usage("sonde_identification", self.indices.usage, 0.1)
             return self.indices
 
         main_module.identifier = fausse_sonde
