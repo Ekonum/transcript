@@ -68,13 +68,13 @@ from .chatter import ChatterError, composer
 from .client_diagnostics import browser_family, error_summary
 from .coffre import Coffre, CoffreIndisponible
 from . import dashboard
-from .db import Database
+from .db import Database, PilotRetentionRequired, TrashPurgeConflict
 from .fx import EuroRate
 from .odoo import OdooGateway, OdooUnavailable
 from .secrets import BrokerAuth, GeminiGrantKey, GeminiKey, SecretError
 from .recovery import register_recovery_routes
 from .stockage import (
-    MORCEAU, ArchiveRetentionPending, StockageIndisponible, UploadProgress, stockage_depuis,
+    MORCEAU, ArchiveRetentionPending, PurgeOutcomeUnknown, StockageIndisponible, UploadProgress, stockage_depuis,
 )
 from .enqueteur import MODELE_ENQUETE, Conclusion, enqueter, enqueter_confirme
 from .sonde import FENETRE_SECONDES, identifier
@@ -441,15 +441,18 @@ def create_app(
         corbeille et on réessaiera, plutôt que de laisser un fichier
         orphelin que plus rien ne référence.
         """
-        if db.has_archive_copy(job_id):
-            raise ArchiveRetentionPending(
-                "Réunion conservée dans la corbeille. Le responsable de conservation doit retirer ses copies pilotes."
-            )
-        job = db.get_job(job_id) or {}
-        file_id = job.get("video_file_id")
-        if file_id and not db.media_in_use(file_id, excluding_job=job_id):
-            stockage().supprimer(file_id)
-        db.supprimer_job(job_id)
+        with db.reserve_trash_purge(job_id) as (file_id, retry):
+            try:
+                if file_id and not db.media_in_use(file_id, excluding_job=job_id):
+                    stockage().supprimer(file_id)
+            except PurgeOutcomeUnknown:
+                raise
+            except StockageIndisponible:
+                if not retry:
+                    db.release_trash_purge(job_id)
+                raise
+            db.supprimer_job(job_id)
+
     coffre = Coffre(config.secret_key)
 
     def odoo_pour(owner_id: int) -> OdooGateway:
@@ -500,6 +503,11 @@ def create_app(
                 expiry.cancel()
 
     app = FastAPI(title="EkoVideo", version="1.0", lifespan=lifespan)
+
+    @app.exception_handler(TrashPurgeConflict)
+    async def trash_conflict(_request: Request, exc: TrashPurgeConflict) -> JSONResponse:
+        return JSONResponse({"detail": str(exc)}, status_code=status.HTTP_409_CONFLICT)
+
     app.state.settings = config
     app.state.db = db
     app.state.keys = keys
@@ -1121,9 +1129,9 @@ def create_app(
             try:
                 effacer(int(job["id"]))
                 supprimees.append(int(job["id"]))
-            except ArchiveRetentionPending:
+            except (ArchiveRetentionPending, PilotRetentionRequired):
                 retained += 1
-            except StockageIndisponible as exc:
+            except (StockageIndisponible, TrashPurgeConflict) as exc:
                 log.warning("réunion %s gardée à la corbeille : %s", job["id"], exc)
         result = {"deleted": supprimees}
         if retained:
@@ -1166,6 +1174,8 @@ def create_app(
         morceaux à transcript, qui les relaie.
         """
         job = owned_job(job_id, owner_id)
+        if job["purge_pending"]:
+            raise TrashPurgeConflict("Cette réunion est en cours de suppression.")
         if job["video_file_id"] and not payload.remplacer:
             raise HTTPException(
                 status.HTTP_409_CONFLICT, "Cette réunion a déjà sa vidéo."
@@ -1343,7 +1353,7 @@ def create_app(
                 try:
                     effacer(perime)
                     log.info("corbeille : réunion %s purgée", perime)
-                except StockageIndisponible as exc:
+                except (StockageIndisponible, TrashPurgeConflict) as exc:
                     log.warning("corbeille : réunion %s gardée : %s", perime, exc)
         response.headers["X-Total-Count"] = str(db.count_jobs(owner_id, etat, status))
         return [

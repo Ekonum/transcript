@@ -63,6 +63,10 @@ class StockageIndisponible(RuntimeError):
     """Le stockage vidéo n'est pas configuré ou ne répond pas."""
 
 
+class PurgeOutcomeUnknown(StockageIndisponible):
+    """A Drive removal may have happened. Confirm it before allowing a restore."""
+
+
 class ArchiveRetentionPending(StockageIndisponible):
     """The pilot cannot confirm permanent removal under its reader/creator grants."""
 
@@ -366,8 +370,17 @@ class DriveStockage(_ClientGoogle):
         except StockageIndisponible as exc:
             # Un fichier déjà absent ne doit pas empêcher de purger la
             # réunion ; le reste se journalise pour qu'on le voie.
-            if "(404)" not in str(exc):
-                raise
+            cause = exc.__cause__
+            if isinstance(cause, urllib.error.HTTPError):
+                if cause.code == 404:
+                    return
+                if cause.code < 500 and cause.code != 408:
+                    raise
+            if isinstance(cause, urllib.error.URLError):
+                raise PurgeOutcomeUnknown("La suppression Drive reste à confirmer. Relance la suppression définitive.") from exc
+            raise
+        except (OSError, HTTPException) as exc:
+            raise PurgeOutcomeUnknown("La suppression Drive reste à confirmer. Relance la suppression définitive.") from exc
 
 
 class GcsStockage(_ClientGoogle):

@@ -12,6 +12,7 @@ pyannote.
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import re
@@ -28,6 +29,14 @@ from zoneinfo import ZoneInfo
 from .user_identity import IdentityConflict, VerifiedKeycloakIdentity
 
 PARIS = ZoneInfo("Europe/Paris")
+
+
+class TrashPurgeConflict(RuntimeError):
+    """The meeting cannot be changed while its confirmed removal is in progress."""
+
+
+class PilotRetentionRequired(TrashPurgeConflict):
+    """A retained copy still needs a decision from the retention operator."""
 
 
 def meeting_date_utc(value: str | None) -> str | None:
@@ -374,6 +383,7 @@ class Database:
             ("video_lectures", "INTEGER NOT NULL DEFAULT 0"),
             ("archived_at", "TEXT"),
             ("deleted_at", "TEXT"),
+            ("purge_pending", "INTEGER NOT NULL DEFAULT 0"),
         ):
             self._ensure_column(conn, "jobs", colonne, ddl)
 
@@ -835,11 +845,42 @@ class Database:
     def restaurer_job(self, job_id: int) -> None:
         """Ressort d'archive comme de corbeille : un seul geste à retenir."""
         with self.connect() as conn:
-            conn.execute(
+            changed = conn.execute(
                 "UPDATE jobs SET deleted_at = NULL, archived_at = NULL, "
-                "updated_at = ? WHERE id = ?",
+                "updated_at = ? WHERE id = ? AND purge_pending = 0",
                 (datetime.now().isoformat(timespec="seconds"), job_id),
-            )
+            ).rowcount
+        if not changed:
+            raise TrashPurgeConflict("La suppression définitive empêche de restaurer cette réunion.")
+
+    @contextmanager
+    def reserve_trash_purge(self, job_id: int) -> Iterator[tuple[str | None, bool]]:
+        """Reserve the media before contacting storage. Never hold SQLite during network I/O.
+
+        Only purges share the process lock. A retry can recover a durable marker
+        after a worker crash, without racing a worker still removing the media.
+        """
+        with self.path.with_name(self.path.name + ".purge.lock").open("a+b") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise TrashPurgeConflict("Une suppression est déjà en cours. Réessaie dans un instant.") from exc
+            with self.connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                job = conn.execute("SELECT video_file_id, deleted_at, purge_pending FROM jobs WHERE id = ?",
+                                   (job_id,)).fetchone()
+                if not job or not job["deleted_at"]:
+                    raise TrashPurgeConflict("Cette réunion a quitté la corbeille.")
+                if self.has_archive_copy(job_id):
+                    raise PilotRetentionRequired(
+                        "Réunion conservée dans la corbeille. Le responsable de conservation doit retirer ses copies pilotes."
+                    )
+                conn.execute("UPDATE jobs SET purge_pending = 1 WHERE id = ?", (job_id,))
+            yield job["video_file_id"], bool(job["purge_pending"])
+
+    def release_trash_purge(self, job_id: int) -> None:
+        with self.connect() as conn:
+            conn.execute("UPDATE jobs SET purge_pending = 0 WHERE id = ?", (job_id,))
 
     def supprimer_job(self, job_id: int) -> None:
         """Suppression définitive, index de recherche compris.
@@ -857,10 +898,12 @@ class Database:
         la nouvelle soit entière : un envoi abandonné ne la perd pas."""
         upload_id = secrets.token_hex(16)
         with self.connect() as conn:
-            conn.execute(
+            changed = conn.execute(
                 "UPDATE jobs SET video_session = ?, video_bytes = ?, video_received = 0, "
-                "video_upload_id = ? WHERE id = ?", (session, int(taille), upload_id, job_id),
-            )
+                "video_upload_id = ? WHERE id = ? AND purge_pending = 0", (session, int(taille), upload_id, job_id),
+            ).rowcount
+        if not changed:
+            raise TrashPurgeConflict("Cette réunion est en cours de suppression.")
         return upload_id
 
     # -- migration Drive → Cloud Storage --------------------------------
@@ -895,12 +938,12 @@ class Database:
         return True
 
     def has_archive_copy(self, job_id: int) -> bool:
-        with self.connect() as conn:
-            return conn.execute(
-                "SELECT 1 FROM storage_migrations WHERE job_id = ? "
-                "UNION ALL SELECT 1 FROM storage_archive_attempts WHERE job_id = ? LIMIT 1",
-                (job_id, job_id),
-            ).fetchone() is not None
+        # Keep the caller's write reservation when reading inside a transaction.
+        return self._conn().execute(
+            "SELECT 1 FROM storage_migrations WHERE job_id = ? "
+            "UNION ALL SELECT 1 FROM storage_archive_attempts WHERE job_id = ? LIMIT 1",
+            (job_id, job_id),
+        ).fetchone() is not None
 
     def media_in_use(self, file_id: str, *, excluding_job: int = 0) -> bool:
         """Check current media and both pilot ledgers in the same snapshot."""
@@ -964,7 +1007,7 @@ class Database:
             result = conn.execute(
                 "UPDATE jobs SET video_file_id = ?, video_stored_bytes = NULLIF(?, 0), "
                 "video_bytes = ?, video_session = NULL, video_received = NULL, video_upload_id = NULL, "
-                "video_uploaded_at = ? WHERE id = ? AND video_file_id IS NULL AND video_session IS NULL",
+                "video_uploaded_at = ? WHERE id = ? AND purge_pending = 0 AND video_file_id IS NULL AND video_session IS NULL",
                 (file_id, size, size, datetime.now().isoformat(timespec="seconds"), job_id),
             )
             return result.rowcount == 1
@@ -999,14 +1042,6 @@ class Database:
                     (limite,),
                 )
             ]
-
-    def purger_corbeille(self, jours: int) -> list[int]:
-        """Vide ce qui a dépassé le délai de rétention. Rend les
-        identifiants supprimés, pour que ça se journalise."""
-        perimes = self.corbeille_perimee(jours)
-        for job_id in perimes:
-            self.supprimer_job(job_id)
-        return perimes
 
     def renommer_interlocuteurs(self, job_id: int, carte: dict[str, str]) -> dict[str, str]:
         """Applique les noms choisis aux répliques, pas seulement à la carte.
@@ -1639,7 +1674,7 @@ class Database:
                 "video_stored_bytes = COALESCE(?, video_stored_bytes), "
                 "video_uploaded_at = COALESCE(?, video_uploaded_at), "
                 "video_session = ? "
-                "WHERE id = ? AND video_session = ? AND COALESCE(video_received, 0) = ?",
+                "WHERE id = ? AND purge_pending = 0 AND video_session = ? AND COALESCE(video_received, 0) = ?",
                 (received, file_id, received if file_id else None,
                  datetime.now().isoformat(timespec="seconds") if file_id else None,
                  None if file_id else session, job_id, session, previous),

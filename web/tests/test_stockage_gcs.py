@@ -358,6 +358,24 @@ class StockageDepuisTestCase(unittest.TestCase):
                 self.assertEqual(b"".join(mix.lire("gsb:test-bucket:1:reunions/test").flux), b"x")
             self.assertEqual(principals, [config.gcp_compte, config.gcs_service_account])
 
+    def test_drive_removal_distinguishes_refusal_absence_and_a_lost_receipt(self):
+        for status in (403, 404, 408, 503, None):
+            with self.subTest(status=status):
+                def refused(request, timeout=None):
+                    if status is None:
+                        raise TimeoutError("fixture")
+                    raise urllib.error.HTTPError(request.full_url, status, "fixture", {}, io.BytesIO())
+                storage = DriveStockage(lambda: "fixture", "folder", opener=refused)
+                if status == 404:
+                    storage.supprimer("f1")
+                elif status == 403:
+                    with self.assertRaises(StockageIndisponible) as caught:
+                        storage.supprimer("f1")
+                    self.assertNotIsInstance(caught.exception, module.PurgeOutcomeUnknown)
+                else:
+                    with self.assertRaises(module.PurgeOutcomeUnknown):
+                        storage.supprimer("f1")
+
     def test_invalid_archive_configuration_keeps_drive_and_never_uses_it_for_cloud_ids(self):
         config = self._config(gcs_bucket="test-bucket", gcs_service_account="")
         with self.assertLogs("ekovideo.web", level="ERROR"):
@@ -555,6 +573,61 @@ class MigrationTestCase(unittest.TestCase):
         self.assertEqual(self.drive.files["d1"], b"first meeting")
         self.assertEqual(self.drive.deleted, [])
         self.assertEqual(len(self.bucket.objects), 1)
+
+    def test_a_purge_reservation_serializes_restore_upload_and_migration(self):
+        from fastapi.testclient import TestClient
+        from app.main import create_app
+        from tests.test_api import _settings
+
+        job = self._job("d1", 13)
+        self.db.jeter_job(job)
+        stale_candidate = {"id": job, "video_file_id": "d1", "video_bytes": 13}
+        app = create_app(_settings(self.db.path.parent), database=self.db, stockage_factory=lambda: self.mix)
+        with TestClient(app) as client:
+            delete_media = self.drive.supprimer
+
+            def intercept(file_id):
+                self.assertEqual(client.post(f"/api/jobs/{job}/restore").status_code, 409)
+                self.assertEqual(client.delete(f"/api/jobs/{job}/permanent").status_code, 409)
+                self.assertEqual(migrate(self.db, self.mix, job_ids={job}, out=io.StringIO()), (0, 1))
+                self.assertFalse(self.db.prepare_archive_copy(stale_candidate, "gs://test/rejected"))
+                self.assertEqual(client.post(f"/api/jobs/{job}/video",
+                                             json={"taille": 4, "remplacer": True}).status_code, 409)
+                delete_media(file_id)
+
+            with mock.patch.object(self.drive, "supprimer", side_effect=intercept):
+                self.assertEqual(client.delete(f"/api/jobs/{job}/permanent").status_code, 204)
+        self.assertIsNone(self.db.get_job(job))
+        self.assertFalse(self.db.has_archive_copy(job))
+        self.assertEqual(self.bucket.objects, {})
+
+    def test_confirmed_refusal_releases_purge_but_an_unknown_outcome_requires_confirmation(self):
+        from fastapi.testclient import TestClient
+        from app.db import TrashPurgeConflict
+        from app.main import create_app
+        from tests.test_api import _settings
+
+        job = self._job("d1", 13)
+        self.db.jeter_job(job)
+        url = f"/api/jobs/{job}"
+        app = create_app(_settings(self.db.path.parent), database=self.db, stockage_factory=lambda: self.mix)
+        with TestClient(app) as client:
+            denied = StockageIndisponible("Le stockage a refusé la suppression.")
+            with mock.patch.object(self.drive, "supprimer", side_effect=denied):
+                self.assertEqual(client.delete(url + "/permanent").status_code, 502)
+                self.assertEqual(client.post(url + "/restore").status_code, 200)
+                self.assertEqual(client.delete(url + "/permanent").status_code, 409)
+            self.db.jeter_job(job)
+            with mock.patch.object(self.drive, "supprimer", side_effect=module.PurgeOutcomeUnknown("coupure")):
+                self.assertEqual(client.delete(url + "/permanent").status_code, 502)
+            reopened = Database(self.db.path)
+            with self.assertRaises(TrashPurgeConflict):
+                reopened.restaurer_job(job)
+            with mock.patch.object(self.drive, "supprimer", side_effect=denied):
+                self.assertEqual(client.delete(url + "/permanent").status_code, 502)
+                self.assertEqual(client.post(url + "/restore").status_code, 409)
+            self.assertEqual(client.delete(url + "/permanent").status_code, 204)
+        self.assertIsNone(self.db.get_job(job))
 
     def test_only_the_selected_managed_video_is_copied(self):
         selected, other = self._job("d1", 13), self._job("d2", 14)
