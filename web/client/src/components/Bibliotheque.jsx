@@ -188,8 +188,7 @@ export function Bibliotheque({ surOuvrir, surLancer, surVue }) {
       {etat === 'corbeille' ? (
         <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
           <p className="text-ekn-sm text-ekn-text-muted">
-            Les réunions jetées disparaissent définitivement au bout de{' '}
-            {retention} jours.
+            La suppression automatique commence après {retention} jours en corbeille.
           </p>
           {jobs?.length ? (
             <button
