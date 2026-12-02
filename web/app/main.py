@@ -31,6 +31,7 @@ from functools import cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Literal
+from urllib.parse import urlencode
 
 from fastapi import Depends, FastAPI, HTTPException, Request, status
 from fastapi import Response
@@ -1577,11 +1578,34 @@ def create_app(
     # -- portal sign-in (keycloak-jwt mode only) -------------------------
 
     if oidc is not None:
+        def login_error(request: Request, code: int, message: str, next_path: str = "/") -> Response:
+            headers = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer", "Vary": "Accept"}
+            if "text/html" not in request.headers.get("accept", "").lower():
+                return JSONResponse({"detail": message}, status_code=code, headers=headers)
+            retry = "/oidc/login"
+            if next_path != "/":
+                retry += "?" + urlencode({"next": safe_next(next_path)})
+            headers["Content-Security-Policy"] = (
+                "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'"
+            )
+            return HTMLResponse(f"""<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Connexion à Transcript</title>
+<style>
+:root {{color-scheme:light dark;font:100%/1.5 system-ui,sans-serif}}
+body {{max-width:32rem;margin:12vh auto;padding:0 1.5rem}}
+h1 {{font-size:1.75rem;line-height:1.2}}
+a {{display:inline-block;padding:.65rem 1rem;background:#165e55;color:white;border-radius:.5rem}}
+a:focus-visible {{outline:3px solid currentColor;outline-offset:3px}}
+</style></head><body><main><h1>Connexion à Transcript</h1>
+<p>{html.escape(message)}</p><a href="{html.escape(retry, quote=True)}">Reprendre la connexion</a>
+</main></body></html>""", status_code=code, headers=headers)
+
         @app.get("/oidc/login", include_in_schema=False)
-        def oidc_login_start(next: str = "/") -> RedirectResponse:
+        def oidc_login_start(request: Request, next: str = "/") -> Response:
             if not oidc.configured:
-                raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE,
-                                    "Connexion par le portail pas encore configurée.")
+                return login_error(request, 503, "La connexion par le Portail est indisponible. "
+                                  "Réessayez dans quelques minutes.", next)
             state, nonce = secrets.token_urlsafe(24), secrets.token_urlsafe(24)
             verifier, challenge = pkce_pair()
             db.save_oidc_login(state, nonce, verifier, safe_next(next))
@@ -1590,20 +1614,29 @@ def create_app(
                 status_code=status.HTTP_302_FOUND)
 
         @app.get("/oidc/callback", include_in_schema=False)
-        def oidc_callback(state: str = "", code: str = "", error: str = "") -> Response:
+        def oidc_callback(request: Request, state: str = "", code: str = "", error: str = "") -> Response:
             pending = db.pop_oidc_login(state) if state else None
-            if error or not code or pending is None:
-                # Expired, replayed or refused: start again rather than explain.
+            next_path = pending["next_path"] if pending else "/"
+            if error:
+                message = ("La connexion a été interrompue au Portail." if error == "access_denied"
+                           else "Le Portail n’a pas pu terminer la connexion.")
+                return login_error(request, 401, message, next_path)
+            if not code or pending is None:
+                if "text/html" in request.headers.get("accept", "").lower():
+                    return login_error(request, 401, "Ce lien de connexion a expiré ou a déjà servi.", next_path)
                 return RedirectResponse("/oidc/login", status_code=status.HTTP_302_FOUND)
             try:
                 tokens = oidc.exchange(code, pending["verifier"])
                 identity = oidc.identity(str(tokens.get("id_token") or ""), pending["nonce"])
                 owner = db.user_id_for_keycloak(identity, link_legacy=config.keycloak_link_legacy)
-            except AuthError as exc:
-                raise HTTPException(status.HTTP_401_UNAUTHORIZED, str(exc)) from exc
-            except IdentityConflict as exc:
-                raise HTTPException(status.HTTP_403_FORBIDDEN, str(exc)) from exc
-            response = RedirectResponse(pending["next_path"], status_code=status.HTTP_302_FOUND)
+            except AuthError:
+                return login_error(request, 401, "Transcript n’a pas pu confirmer votre identité auprès du Portail. "
+                                  "Si le problème persiste, contactez votre administrateur.", next_path)
+            except IdentityConflict:
+                return login_error(request, 403, "Le compte du Portail n’a pas pu être associé à votre bibliothèque. "
+                                  "Contactez votre administrateur.", next_path)
+            response = RedirectResponse(next_path, status_code=status.HTTP_302_FOUND,
+                                        headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
             response.set_cookie(
                 SESSION_COOKIE, db.open_web_session(owner, SESSION_HOURS),
                 max_age=int(SESSION_HOURS * 3600), httponly=True, secure=True,
