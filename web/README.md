@@ -217,6 +217,12 @@ position exacte. La progression atteint 100 % lorsque la taille totale et
 le reçu final correspondent au fichier. Pendant un remplacement, l’ancienne
 archive reste lisible jusqu’à la confirmation de la nouvelle.
 
+La fiche, la bibliothèque et la récupération utilisent la taille de l’archive
+lisible. Le suivi d’envoi utilise la taille du fichier en cours de transfert.
+Pour un remplacement commencé avant cette distinction, la taille de l’ancienne
+archive peut rester inconnue. La prochaine lecture la retrouve dans les
+en-têtes du fichier. Ouvrir la bibliothèque ne déclenche aucune lecture.
+
 Un onglet ouvert avant un déploiement peut encore référencer un ancien
 worker. Le signal de démarrage du module distingue ce cas d'une erreur
 de fichier : un échec avant ce signal affiche « Recharger la page », sans
@@ -265,6 +271,10 @@ propriétaire de l'application web.
 | `HEAD /api/mobile/recordings/{id}` | `Upload-Offset` : où reprendre après une coupure |
 | `PATCH /api/mobile/recordings/{id}` | Un morceau à `Upload-Offset`, au plus 16 Mio, multiple de 256 Kio sauf le dernier ; `Upload-Checksum: sha256 …` vérifié (460 sinon) |
 | `POST /api/mobile/recordings/{id}/done` | 409 tant que tout n'est pas reçu ; sinon le lien `/?reunion=<id>` et le texte de la notification que le téléphone affiche tel quel. Le téléphone n'efface son fichier qu'après cette réponse |
+
+Deux créations simultanées pour le même compte et la même empreinte ouvrent un
+seul envoi. Si son ouverture se prolonge, le téléphone peut répéter la création
+après le délai `Retry-After` indiqué par la réponse 503.
 
 Si Drive ne confirme qu’une partie du morceau, Transcript répond 502 et indique
 le nombre exact d’octets reçus dans `Upload-Offset`. Après une erreur ou une

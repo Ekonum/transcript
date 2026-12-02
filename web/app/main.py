@@ -1286,6 +1286,8 @@ def create_app(
         traitement = "processing" in (
             request.headers.get("x-video-purpose"), request.query_params.get("purpose"),
         )
+        if job["video_stored_bytes"] is None and (size := reponse.file_size) is not None:
+            db.remember_stored_size(job_id, job["video_file_id"], size)
         if plage in ("", "bytes=0-") and not traitement:
             db.compter_lecture_video(job_id)
         return StreamingResponse(
@@ -1349,9 +1351,10 @@ def create_app(
                 "archived_at": job["archived_at"],
                 "deleted_at": job["deleted_at"],
                 "meeting_date": job["meeting_date"],
-                # De quoi retraiter depuis la liste : la vidéo stockée est
-                # relue par le navigateur, qui doit en connaître le poids.
-                "video_bytes": job["video_bytes"] if job["video_file_id"] else None,
+                # Une archive ancienne peut rester lisible avant que sa
+                # taille soit retrouvée lors d'une lecture.
+                "has_video": bool(job["video_file_id"]),
+                "video_bytes": job["video_stored_bytes"],
                 "reprocessable": job["status"] in REPROCESSABLE and not job["transcript"],
                 # Seulement pour ce qui tourne encore : la bibliothèque
                 # montre une réunion en cours progresser pendant qu'on en
@@ -1423,7 +1426,7 @@ def create_app(
             "video": {
                 "presente": bool(job["video_file_id"]),
                 "en_cours": bool(job["video_session"]),
-                "octets": job["video_bytes"],
+                "octets": job["video_stored_bytes"],
                 "deposee_le": job["video_uploaded_at"],
                 "lectures": job["video_lectures"] or 0,
             },

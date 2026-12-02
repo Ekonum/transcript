@@ -402,7 +402,7 @@ function Selection({ jobs, etat, total, surTout, surVider, surFait, surErreur, s
   const n = jobs.length;
   const pluriel = n > 1 ? 's' : '';
   const terminees = jobs.filter((j) => j.status === 'termine');
-  const aRetraiter = jobs.filter((j) => j.reprocessable && j.video_bytes);
+  const aRetraiter = jobs.filter((j) => j.reprocessable && (j.has_video ?? j.video_bytes));
 
   // Retraiter en lot : tout passe par la file de « Nouvelle
   // transcription », une réunion après l'autre, comme des fichiers déposés.

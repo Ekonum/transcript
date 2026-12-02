@@ -5,8 +5,10 @@ import hashlib
 import io
 import json
 import tempfile
+import threading
 import unittest
 import urllib.error
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -17,8 +19,8 @@ from .test_api import FauxStockage, _settings
 from .test_keycloak_identity import AUDIENCE, ISSUER, SignedTokens
 from app.db import Database
 from app.main import create_app
-from app.mobile import PIECE_ALIGNMENT
-from app.stockage import DriveStockage, UploadProgress
+from app.mobile import PIECE_ALIGNMENT, creation_lock
+from app.stockage import DriveStockage, StockageIndisponible, UploadProgress
 
 DEVICE = "ekonum-device"
 
@@ -50,8 +52,8 @@ class MobileRecordingTests(unittest.TestCase):
         self.audio = bytes(range(256)) * (PIECE_ALIGNMENT // 256) * 2 + b"fin"  # 2 pieces + tail
         self.sha = hashlib.sha256(self.audio).hexdigest()
 
-    def client(self, **changes):
-        return TestClient(create_app(replace(self.settings, **changes), database=self.db,
+    def client(self, *, database=None, **changes):
+        return TestClient(create_app(replace(self.settings, **changes), database=database or self.db,
                                      keycloak_verifier=self.tokens.verifier,
                                      stockage_factory=lambda: self.drive))
 
@@ -211,6 +213,93 @@ class MobileRecordingTests(unittest.TestCase):
         job = self.db.get_job(done["job_id"])
         self.assertEqual(job["status"], "recovered")
         self.assertTrue(job["meeting_date"].startswith("2026-11-23"))
+
+    def test_simultaneous_creations_get_the_same_ready_upload(self):
+        # Two server instances share the volume and storage, as during
+        # a deployment. Hold the first request while storage opens.
+        started = threading.Event()
+        release = threading.Event()
+        second_authenticated = threading.Event()
+        open_upload = self.drive.ouvrir_envoi
+
+        def delayed_open(*args):
+            started.set()
+            self.assertTrue(release.wait(5))
+            return open_upload(*args)
+
+        first_client = self.client()
+        other_db = Database(self.db.path)
+        second_client = self.client(database=other_db)
+        identify = other_db.user_id_for_keycloak
+
+        def identify_second(*args, **kwargs):
+            owner = identify(*args, **kwargs)
+            second_authenticated.set()
+            return owner
+
+        with first_client, second_client, ThreadPoolExecutor(2) as pool, \
+                patch.object(self.drive, "ouvrir_envoi", side_effect=delayed_open), \
+                patch.object(other_db, "user_id_for_keycloak", side_effect=identify_second):
+            first = pool.submit(self.create, first_client)
+            try:
+                self.assertTrue(started.wait(5))
+                second = pool.submit(self.create, second_client)
+                self.assertTrue(second_authenticated.wait(5))
+                try:
+                    second.result(timeout=0.1)
+                except FutureTimeout:
+                    pass
+            finally:
+                release.set()
+            a, b = first.result(timeout=5), second.result(timeout=5)
+        self.assertEqual((a.status_code, b.status_code), (201, 201))
+        self.assertEqual(a.headers["Location"], b.headers["Location"])
+        self.assertEqual(len(self.drive.sessions), 1)
+
+    def test_retry_repairs_a_mobile_creation_interrupted_before_storage_opened(self):
+        with self.client() as client:
+            owner = self.db.user_id_for_keycloak(self.tokens.verifier.identity_from_token(self.tokens.token()),
+                                                 link_legacy=False)
+            job_id = self.db.create_job(owner_id=owner, filename="interrupted.aac", duration_seconds=10,
+                                        model="", language="fr", context={"recovered_from": "mobile",
+                                        "checksum": self.sha}, chunks=[])
+            retry = self.create(client)
+            self.assertEqual(retry.status_code, 201)
+            self.assertEqual(retry.headers["Location"], f"/api/mobile/recordings/{job_id}")
+            self.assertEqual(self.patch(client, retry.headers["Location"], 0, self.audio).status_code, 204)
+            self.assertEqual(self.db.get_job(job_id)["status"], "recovered")
+
+    def test_slow_storage_creation_is_retryable_without_creating_a_second_job(self):
+        with self.client() as client:
+            owner = self.db.user_id_for_keycloak(self.tokens.verifier.identity_from_token(self.tokens.token()),
+                                                 link_legacy=False)
+            with creation_lock(self.db.path, owner, self.sha):
+                waiting = self.create(client)
+            self.assertEqual(waiting.status_code, 503)
+            self.assertEqual(waiting.headers["Retry-After"], "1")
+            self.assertEqual(self.drive.sessions, {})
+            self.assertEqual(self.create(client).status_code, 201)
+
+    def test_storage_open_failure_releases_creation_for_the_next_try(self):
+        with self.client() as client:
+            with patch.object(self.drive, "ouvrir_envoi", side_effect=StockageIndisponible("hors ligne")):
+                self.assertEqual(self.create(client).status_code, 503)
+            self.assertEqual(self.create(client).status_code, 201)
+            self.assertEqual(len(self.drive.sessions), 1)
+
+    def test_historical_duplicate_prefers_a_ready_file_over_an_empty_row(self):
+        with self.client() as client:
+            owner = self.db.user_id_for_keycloak(self.tokens.verifier.identity_from_token(self.tokens.token()),
+                                                 link_legacy=False)
+            args = dict(owner_id=owner, filename="meeting.aac", duration_seconds=10, model="", language="fr",
+                        context={"recovered_from": "mobile", "checksum": self.sha}, chunks=[])
+            self.db.create_job(**args)
+            ready = self.db.create_job(**args)
+            self.db.ouvrir_envoi_video(ready, "test-session", len(self.audio))
+            self.assertTrue(self.db.record_upload_receipt(ready, "test-session", 0, len(self.audio), "test-file"))
+            retry = self.create(client)
+            self.assertEqual(retry.headers["Location"], f"/api/mobile/recordings/{ready}")
+            self.assertEqual(self.drive.sessions, {})
 
     def test_corrupted_piece_is_refused_with_460(self):
         with self.client() as client:
