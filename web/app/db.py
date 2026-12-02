@@ -1493,7 +1493,9 @@ class Database:
             row = conn.execute(
                 "SELECT * FROM jobs WHERE owner_id = ? AND deleted_at IS NULL "
                 "AND json_extract(context_json, '$.recovered_from') = 'mobile' "
-                "AND json_extract(context_json, '$.checksum') = ? ORDER BY id LIMIT 1",
+                "AND json_extract(context_json, '$.checksum') = ? "
+                "ORDER BY (video_file_id IS NOT NULL AND video_session IS NULL) DESC, "
+                "(video_session IS NOT NULL) DESC, id LIMIT 1",
                 (owner_id, sha256),
             ).fetchone()
         return dict(row) if row else None
