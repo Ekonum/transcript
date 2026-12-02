@@ -350,6 +350,15 @@ class RecoveryApiTestCase(unittest.TestCase):
         self.db.set_meeting_date(job_id, "2026-09-21T18:34")
         return job_id
 
+    def test_recovery_keeps_an_original_used_by_transcript(self):
+        self._connecter()
+        other = self._reunion_deja_transcrite()
+        self.assertTrue(self.db.attach_recovered_video(other, "f1", int(self.google.fichiers["f1"]["size"])))
+        response = self.client.post("/api/recovery/drive/f1", json={"trash_original": True})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["original"], "kept_managed")
+        self.assertEqual(self.google.corbeille, [])
+
     def test_ranger_avec_la_reunion_existante_plutot_qu_en_creer_une(self):
         self._connecter()
         job_id = self._reunion_deja_transcrite()

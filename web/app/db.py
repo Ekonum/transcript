@@ -278,6 +278,7 @@ CREATE INDEX IF NOT EXISTS idx_recovered_checksum ON recovered_sources (checksum
 CREATE TABLE IF NOT EXISTS storage_archive_attempts (
     object_name TEXT PRIMARY KEY,
     job_id INTEGER NOT NULL,
+    drive_id TEXT,
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS storage_archive_attempts_job ON storage_archive_attempts(job_id);
@@ -327,6 +328,7 @@ class Database:
         nouvelles colonnes s'ajoutent, la table ne se recrée pas.
         """
         self._ensure_column(conn, "storage_migrations", "restored_at", "TEXT")
+        self._ensure_column(conn, "storage_archive_attempts", "drive_id", "TEXT")
         for colonne, ddl in (
             ("odoo_login", "TEXT"),
             ("odoo_key_chiffree", "TEXT"),
@@ -885,8 +887,10 @@ class Database:
             if not active:
                 return False
             conn.execute(
-                "INSERT OR IGNORE INTO storage_archive_attempts (object_name, job_id, created_at) VALUES (?, ?, ?)",
-                (object_name, job["id"], datetime.now(timezone.utc).isoformat(timespec="seconds")),
+                "INSERT INTO storage_archive_attempts (object_name, job_id, drive_id, created_at) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(object_name) DO UPDATE SET drive_id = excluded.drive_id "
+                "WHERE storage_archive_attempts.job_id = excluded.job_id AND storage_archive_attempts.drive_id IS NULL",
+                (object_name, job["id"], job["video_file_id"], datetime.now(timezone.utc).isoformat(timespec="seconds")),
             )
         return True
 
@@ -896,6 +900,16 @@ class Database:
                 "SELECT 1 FROM storage_migrations WHERE job_id = ? "
                 "UNION ALL SELECT 1 FROM storage_archive_attempts WHERE job_id = ? LIMIT 1",
                 (job_id, job_id),
+            ).fetchone() is not None
+
+    def media_in_use(self, file_id: str, *, excluding_job: int = 0) -> bool:
+        """Check current media and both pilot ledgers in the same snapshot."""
+        with self.connect() as conn:
+            return conn.execute(
+                "SELECT 1 FROM jobs WHERE video_file_id = ? AND id != ? "
+                "UNION ALL SELECT 1 FROM storage_migrations WHERE drive_id = ? OR gcs_id = ? "
+                "UNION ALL SELECT 1 FROM storage_archive_attempts WHERE drive_id = ? LIMIT 1",
+                (file_id, excluding_job, file_id, file_id, file_id),
             ).fetchone() is not None
 
     def basculer_video(self, job_id: int, drive_id: str, gcs_id: str, taille: int, md5: str, object_name: str) -> bool:

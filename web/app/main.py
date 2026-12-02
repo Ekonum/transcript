@@ -446,8 +446,9 @@ def create_app(
                 "Réunion conservée dans la corbeille. Le responsable de conservation doit retirer ses copies pilotes."
             )
         job = db.get_job(job_id) or {}
-        if job.get("video_file_id"):
-            stockage().supprimer(str(job["video_file_id"]))
+        file_id = job.get("video_file_id")
+        if file_id and not db.media_in_use(file_id, excluding_job=job_id):
+            stockage().supprimer(file_id)
         db.supprimer_job(job_id)
     coffre = Coffre(config.secret_key)
 
@@ -1190,7 +1191,7 @@ def create_app(
                                         progress.offset, progress.file_id):
             raise HTTPException(status.HTTP_409_CONFLICT, "La position de l’envoi a changé.")
         old_file = job["video_file_id"]
-        if progress.file_id and old_file and old_file != progress.file_id:
+        if progress.file_id and old_file and old_file != progress.file_id and not db.media_in_use(old_file):
             try:
                 stockage().supprimer(old_file)
             except StockageIndisponible as exc:

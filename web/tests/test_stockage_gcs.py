@@ -435,6 +435,7 @@ class MigrationTestCase(unittest.TestCase):
         self.assertEqual(self.db.get_job(job_id)["video_file_id"], "gs:reunions/replaced.mp4")
         self.assertEqual(len(self.bucket.objects), 1)
         self.assertTrue(self.db.has_archive_copy(job_id))
+        self.assertTrue(self.db.media_in_use("d1"))
 
     def test_final_receipt_for_another_object_never_switches_the_meeting(self):
         job_id = self._job("d1", 13)
@@ -528,6 +529,32 @@ class MigrationTestCase(unittest.TestCase):
                     self.db.restaurer_job(job_id)
         self.assertNotIn("DELETE", {method for method, _ in self.bucket.calls})
         self.assertEqual(self.drive.deleted, [])
+
+    def test_replacing_a_pilot_and_purging_a_shared_reference_keep_its_drive_original(self):
+        from fastapi.testclient import TestClient
+        from app.main import create_app
+        from tests.test_api import _settings
+
+        pilot, other = self._job("d1", 13), self._job("d1", 13)
+        self.assertEqual(migrate(self.db, self.mix, job_ids={pilot}, out=io.StringIO()), (1, 0))
+        app = create_app(_settings(self.db.path.parent), database=self.db, stockage_factory=lambda: self.mix)
+        with TestClient(app) as client:
+            self.db.jeter_job(other)
+            self.assertEqual(client.delete(f"/api/jobs/{other}/permanent").status_code, 204)
+            self.assertIsNone(self.db.get_job(other))
+            self.assertEqual(restore(self.db, self.drive, job_ids={pilot}, out=io.StringIO()), (1, 0))
+            url = f"/api/jobs/{pilot}/video"
+            upload = client.post(url, json={"taille": 4, "remplacer": True})
+            self.assertEqual(upload.status_code, 200)
+            receipt = module.UploadProgress(4, "new-drive-media")
+            with mock.patch.object(self.mix, "upload_chunk", return_value=receipt):
+                response = client.put(url, params={"debut": 0}, content=b"test",
+                                      headers={"X-Archive-Upload": upload.json()["upload_id"]})
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(self.db.get_job(pilot)["video_file_id"], "new-drive-media")
+        self.assertEqual(self.drive.files["d1"], b"first meeting")
+        self.assertEqual(self.drive.deleted, [])
+        self.assertEqual(len(self.bucket.objects), 1)
 
     def test_only_the_selected_managed_video_is_copied(self):
         selected, other = self._job("d1", 13), self._job("d2", 14)

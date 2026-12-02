@@ -820,6 +820,8 @@ def register_recovery_routes(
         raise HTTPException(status.HTTP_409_CONFLICT, "Un autre enregistrement a rejoint cette réunion ou est en cours d’envoi.")
 
     def trash_original(drive: UserDrive, file_id: str) -> str:
+        if db.media_in_use(file_id):
+            return "kept_managed"
         try:
             drive.trash(file_id)
             db.mark_original_trashed("drive", file_id)
