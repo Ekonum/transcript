@@ -168,7 +168,7 @@ async function envoyer(cle) {
       // L'erreur part aussi au serveur : sans elle, on ne saurait d'un
       // « network error » que ce qu'en dit la personne qui l'a eu.
       api.reportClientError({
-        job_id: job.job_id, stage: data.stage || '', file_name: fichier.name, message: data.message,
+        job_id: job.job_id, stage: data.stage || '', message: (data.message || '').slice(0, 4000),
       }).catch(() => {});
     }
   };

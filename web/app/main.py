@@ -22,8 +22,10 @@ import secrets
 import html
 import logging
 import os
+import sqlite3
 import time
 import unicodedata
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from functools import cache
 from pathlib import Path
@@ -63,6 +65,7 @@ from .oidc import OidcLogin, pkce_pair, safe_next
 from .mobile import register_mobile_routes
 from .user_identity import IdentityConflict
 from .chatter import ChatterError, composer
+from .client_diagnostics import browser_family, error_summary
 from .coffre import Coffre, CoffreIndisponible
 from . import dashboard
 from .db import Database
@@ -239,9 +242,8 @@ class Reenrichissement(BaseModel):
 
 
 class ClientError(BaseModel):
-    job_id: int | None = None
+    job_id: int | None = Field(default=None, ge=1, le=2**63 - 1)
     stage: str = Field(default="", max_length=40)
-    file_name: str = Field(default="", max_length=500)
     message: str = Field(default="", max_length=4000)
 
 
@@ -484,7 +486,25 @@ def create_app(
     # embarque `dist`. En développement on lance plutôt `npm run dev`,
     # qui sert le client et relaie /api ici.
     static_dir = Path(__file__).resolve().parent.parent / "client" / "dist"
-    app = FastAPI(title="EkoVideo", version="1.0")
+
+    async def expire_client_errors() -> None:
+        while True:
+            try:
+                await asyncio.to_thread(db.purge_client_errors)
+            except sqlite3.Error:
+                log.exception("Impossible de purger les diagnostics du navigateur.")
+            await asyncio.sleep(24 * 3600)
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        async with asyncio.TaskGroup() as group:
+            expiry = group.create_task(expire_client_errors())
+            try:
+                yield
+            finally:
+                expiry.cancel()
+
+    app = FastAPI(title="EkoVideo", version="1.0", lifespan=lifespan)
     app.state.settings = config
     app.state.db = db
     app.state.keys = keys
@@ -953,15 +973,14 @@ def create_app(
     def client_error(
         report: ClientError, request: Request, owner_id: int = Depends(current_user)
     ) -> Response:
-        """Ce que le navigateur a vu échouer, dans les journaux du serveur.
-
-        Une erreur d'encodage ou d'envoi n'arrive jamais jusqu'ici d'elle-
-        même : sans ce relais, on ne sait d'un « network error » que ce
-        qu'en dit la personne qui l'a eu."""
+        """Retient les diagnostics techniques sur les échecs locaux."""
+        stage = report.stage if report.stage in {"archivage", "compression", "encodage", "envoi"} else "inconnue"
+        message = error_summary(report.message)
+        browser = browser_family(request.headers.get("user-agent", ""))
+        job_id = db.record_client_error(owner_id, report.job_id, stage, message, browser)
         log.warning(
-            "erreur navigateur : utilisateur=%s job=%s étape=%s fichier=%s message=%s agent=%s",
-            owner_id, report.job_id, report.stage, report.file_name[:120],
-            report.message[:500], request.headers.get("user-agent", "")[:160],
+            "erreur navigateur : utilisateur=%s job=%s étape=%s message=%s navigateur=%s",
+            owner_id, job_id, stage, message, browser,
         )
         return Response(status_code=status.HTTP_204_NO_CONTENT)
 
