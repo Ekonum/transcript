@@ -323,9 +323,10 @@ class Database:
             ("video_file_id", "TEXT"),
             ("video_bytes", "INTEGER"),
             ("video_session", "TEXT"),
-            # Bytes already relayed to storage for the upload in progress:
-            # where a resumable (tus) upload picks up after a network cut.
+            # Last committed storage receipt shared by phone and browser.
             ("video_received", "INTEGER"),
+            # Public correlation ID, independent of the private storage URL.
+            ("video_upload_id", "TEXT"),
             ("video_uploaded_at", "TEXT"),
             ("video_lectures", "INTEGER NOT NULL DEFAULT 0"),
             ("archived_at", "TEXT"),
@@ -772,14 +773,16 @@ class Database:
             conn.execute("DELETE FROM segments_fts WHERE job_id = ?", (job_id,))
             conn.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
 
-    def ouvrir_envoi_video(self, job_id: int, session: str, taille: int) -> None:
+    def ouvrir_envoi_video(self, job_id: int, session: str, taille: int) -> str:
         """La vidéo déjà là, s'il y en a une, reste lisible jusqu'à ce que
         la nouvelle soit entière : un envoi abandonné ne la perd pas."""
+        upload_id = secrets.token_hex(16)
         with self.connect() as conn:
             conn.execute(
-                "UPDATE jobs SET video_session = ?, video_bytes = ? WHERE id = ?",
-                (session, int(taille), job_id),
+                "UPDATE jobs SET video_session = ?, video_bytes = ?, video_received = 0, "
+                "video_upload_id = ? WHERE id = ?", (session, int(taille), upload_id, job_id),
             )
+        return upload_id
 
     def terminer_envoi_video(self, job_id: int, fichier_id: str) -> str | None:
         """Rend l'identifiant de la vidéo remplacée, à effacer du stockage."""
@@ -1444,7 +1447,7 @@ class Database:
             ).fetchone()
         return dict(row) if row else None
 
-    def record_mobile_receipt(
+    def record_upload_receipt(
         self, job_id: int, session: str, previous: int, received: int, file_id: str | None,
     ) -> bool:
         """Commit a receipt only if no concurrent request has advanced or replaced this upload."""

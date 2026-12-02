@@ -34,21 +34,6 @@ def reply(status, headers=None, **metadata):
     return response
 
 
-class MobileStorage(FauxStockage):
-    def __init__(self):
-        super().__init__()
-        self.file_ids = {}
-
-    def upload_chunk(self, session, start, data, total):
-        file_id = self.envoyer_morceau(session, start, data, total)
-        if file_id:
-            self.file_ids[session] = file_id
-        return self.upload_progress(session, total)
-
-    def upload_progress(self, session, total):
-        return UploadProgress(len(self.sessions[session]), self.file_ids.get(session))
-
-
 class MobileRecordingTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -57,7 +42,7 @@ class MobileRecordingTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup)
         self.db = Database(Path(tmp.name) / "t.db")
-        self.drive = MobileStorage()
+        self.drive = FauxStockage()
         self.settings = _settings(Path(tmp.name), dev_mode=False, auth_mode="keycloak-jwt",
                                   keycloak_issuer=ISSUER, keycloak_audience=AUDIENCE,
                                   keycloak_authorized_party="interactive-test",
@@ -190,7 +175,7 @@ class MobileRecordingTests(unittest.TestCase):
             session = self.db.get_job(job_id)["video_session"]
 
             def delayed_progress(*_):
-                self.assertTrue(self.db.record_mobile_receipt(job_id, session, 0, PIECE_ALIGNMENT, None))
+                self.assertTrue(self.db.record_upload_receipt(job_id, session, 0, PIECE_ALIGNMENT, None))
                 return UploadProgress(0)
 
             with patch.object(self.drive, "upload_progress", side_effect=delayed_progress):

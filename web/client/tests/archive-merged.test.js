@@ -14,7 +14,8 @@ test('l’archive reçoit le fichier assemblé intact sans second encodage', asy
     globalThis.Worker = class { constructor() { throw new Error('Un deuxième encodage a démarré'); } };
     globalThis.fetch = async (url, options) => {
       requests.push({ url, ...options });
-      return new Response(JSON.stringify({ morceau: 1024 }), { status: 200 });
+      if (options.method === 'POST') return Response.json({ morceau: 1024, upload_id: 'merged' });
+      return Response.json({ recu: options.body.size, total: options.body.size, termine: true });
     };
     const merged = new File(['audio assemblé'], 'réunion.m4a', { type: 'audio/mp4' });
     merged.mergedParts = [new File(['a'], 'a.m4a'), new File(['b'], 'b.m4a')];

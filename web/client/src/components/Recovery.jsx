@@ -148,7 +148,7 @@ function macSource(fichiers) {
   const envoyer = async (vue, item, surProgression) => {
     if (!vue.upload) return vue;
     const { description, fichier } = fichiers.get(item.id);
-    await envoyerMorceaux(vue.job_id, fichier, vue.morceau, surProgression);
+    await envoyerMorceaux(vue.job_id, fichier, vue.morceau, surProgression, vue.upload_id);
     return api.macDone(description, vue.job_id);
   };
   return {
