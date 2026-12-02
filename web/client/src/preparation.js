@@ -3,13 +3,25 @@ import { api } from './api.js';
 import { identifier, sonderDuree } from './sonde.js';
 import { fileKey, uniqueFiles } from './organizer.js';
 
+const stableFiles = new WeakSet();
+const pendingReads = new WeakMap();
+
 export async function snapshotFile(file) {
-  if (file.remote || file.size > 400 * 1024 * 1024) return file;
-  const stable = new File([await file.arrayBuffer()], file.name, { type: file.type, lastModified: file.lastModified });
-  if (file.mergedParts) stable.mergedParts = file.mergedParts;
-  if (file.audioParts) stable.audioParts = file.audioParts;
-  if (file.draftState) stable.draftState = file.draftState;
-  return stable;
+  if (file.remote || file.size > 400 * 1024 * 1024 || stableFiles.has(file)) return file;
+  const pending = pendingReads.get(file);
+  if (pending) return pending;
+  // La lecture détache les octets du disque. Une fois la sonde terminée,
+  // le fichier de la file peut libérer cette copie, même s’il attend encore.
+  const read = file.arrayBuffer().then((bytes) => {
+    const stable = new File([bytes], file.name, { type: file.type, lastModified: file.lastModified });
+    if (file.mergedParts) stable.mergedParts = file.mergedParts;
+    if (file.audioParts) stable.audioParts = file.audioParts;
+    if (file.draftState) stable.draftState = file.draftState;
+    stableFiles.add(stable);
+    return stable;
+  }).finally(() => pendingReads.delete(file));
+  pendingReads.set(file, read);
+  return read;
 }
 
 export function meetingMoment(file, duration) {
