@@ -74,7 +74,7 @@ from .odoo import OdooGateway, OdooUnavailable
 from .secrets import BrokerAuth, GeminiGrantKey, GeminiKey, SecretError
 from .identite import IdentiteGoogle
 from .recovery import register_recovery_routes
-from .stockage import MORCEAU, PORTEE as PORTEE_DRIVE, DriveStockage, StockageIndisponible
+from .stockage import MORCEAU, PORTEE as PORTEE_DRIVE, DriveStockage, StockageIndisponible, UploadProgress
 from .enqueteur import MODELE_ENQUETE, Conclusion, enqueter, enqueter_confirme
 from .sonde import FENETRE_SECONDES, identifier
 from .openai_context import SolContextConnection
@@ -1166,16 +1166,60 @@ def create_app(
             )
         except StockageIndisponible as exc:
             raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc)) from exc
-        db.ouvrir_envoi_video(job_id, session, payload.taille)
-        return {"morceau": MORCEAU}
+        upload_id = db.ouvrir_envoi_video(job_id, session, payload.taille)
+        return {"morceau": MORCEAU, "upload_id": upload_id}
+
+    def check_archive_upload(job: dict, upload_id: str | None) -> None:
+        if upload_id is not None and job["video_upload_id"] != upload_id:
+            raise HTTPException(status.HTTP_409_CONFLICT, "Un nouvel envoi a remplacé celui-ci.")
+
+    def commit_archive_progress(job: dict, progress: UploadProgress) -> dict:
+        total = int(job["video_bytes"])
+        if not 0 <= progress.offset <= total or bool(progress.file_id) != (progress.offset == total):
+            raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Le stockage n’a pas confirmé le fichier attendu.")
+        if not db.record_upload_receipt(job["id"], job["video_session"], int(job["video_received"] or 0),
+                                        progress.offset, progress.file_id):
+            raise HTTPException(status.HTTP_409_CONFLICT, "La position de l’envoi a changé.")
+        old_file = job["video_file_id"]
+        if progress.file_id and old_file and old_file != progress.file_id:
+            try:
+                stockage().supprimer(old_file)
+            except StockageIndisponible as exc:
+                log.warning("vidéo %s remplacée mais gardée (réunion %s) : %s", old_file, job["id"], exc)
+        return {"recu": progress.offset, "total": total, "termine": bool(progress.file_id)}
+
+    def known_archive_progress(job: dict) -> dict:
+        total = int(job["video_bytes"] or 0)
+        completed = bool(job["video_file_id"] and not job["video_session"])
+        return {"recu": total if completed else int(job["video_received"] or 0),
+                "total": total, "termine": completed}
+
+    @app.post("/api/jobs/{job_id}/video/progress")
+    def archive_progress(job_id: int, request: Request, owner_id: int = Depends(current_user)) -> dict:
+        job = owned_job(job_id, owner_id)
+        upload_id = request.headers.get("X-Archive-Upload")
+        if not upload_id:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "Identifiant d’envoi requis.")
+        check_archive_upload(job, upload_id)
+        if not job["video_session"]:
+            return known_archive_progress(job)
+        try:
+            progress = stockage().upload_progress(job["video_session"], int(job["video_bytes"]))
+        except StockageIndisponible as exc:
+            raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc)) from exc
+        return commit_archive_progress(job, progress)
 
     @app.put("/api/jobs/{job_id}/video")
     async def envoyer_morceau_video(
         job_id: int, debut: int, request: Request, owner_id: int = Depends(current_user)
     ) -> dict:
         job = owned_job(job_id, owner_id)
+        upload_id = request.headers.get("X-Archive-Upload")
+        check_archive_upload(job, upload_id)
         session = job["video_session"]
         if not session:
+            if upload_id and job["video_file_id"]:
+                return known_archive_progress(job)
             raise HTTPException(
                 status.HTTP_409_CONFLICT, "Aucun envoi de vidéo en cours pour cette réunion."
             )
@@ -1186,24 +1230,36 @@ def create_app(
                 f"Morceau vide ou trop gros (au plus {MORCEAU // (1024 * 1024)} Mio).",
             )
         total = int(job["video_bytes"] or 0)
+        end = debut + len(octets)
+        if debut < 0 or end > total:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "Morceau hors de la taille annoncée.")
         try:
-            fichier_id = await asyncio.to_thread(
-                stockage().envoyer_morceau, session, debut, octets, total
-            )
+            # An old browser may already have sent chunks before the server
+            # was upgraded. Its database row has no confirmed offset yet.
+            if job["video_received"] is None:
+                observed = await asyncio.to_thread(stockage().upload_progress, session, total)
+                state = await asyncio.to_thread(commit_archive_progress, job, observed)
+                if state["termine"]:
+                    return state
+                job["video_received"] = observed.offset
+            received = int(job["video_received"])
+            if debut > received:
+                raise HTTPException(status.HTTP_409_CONFLICT, "Des octets précédents manquent.")
+            if end <= received:
+                return known_archive_progress(job)
+            # An older tab repeats a whole chunk after a lost response.
+            # Keep its already stored prefix and send just the missing bytes.
+            remaining = octets[received - debut:]
+            progress = await asyncio.to_thread(stockage().upload_chunk, session, received, remaining, total)
+            if not received <= progress.offset <= end:
+                raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Le stockage a renvoyé une position incohérente.")
+            state = await asyncio.to_thread(commit_archive_progress, job, progress)
         except StockageIndisponible as exc:
             raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc)) from exc
-        if fichier_id:
-            remplacee = db.terminer_envoi_video(job_id, fichier_id)
-            # L'ancienne n'est effacée qu'une fois la nouvelle entière. Si
-            # le stockage refuse, la réunion est à jour quand même : on le
-            # note pour la retrouver, sans faire échouer l'envoi.
-            if remplacee:
-                try:
-                    await asyncio.to_thread(stockage().supprimer, remplacee)
-                except StockageIndisponible as exc:
-                    log.warning("vidéo %s remplacée mais gardée (réunion %s) : %s",
-                                remplacee, job_id, exc)
-        return {"recu": debut + len(octets), "total": total, "termine": bool(fichier_id)}
+        if not upload_id and progress.offset < end:
+            # Old clients advance a full chunk on any HTTP success.
+            raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Morceau reçu en partie. Réessayer.")
+        return state
 
     @app.get("/api/jobs/{job_id}/video")
     def lire_video(

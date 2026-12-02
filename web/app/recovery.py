@@ -1131,8 +1131,8 @@ def register_recovery_routes(
             )
         except StockageIndisponible as exc:
             raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc)) from exc
-        db.ouvrir_envoi_video(job_id, session, fichier["size"])
-        return {"job_id": job_id, "upload": True, "morceau": MORCEAU}
+        upload_id = db.ouvrir_envoi_video(job_id, session, fichier["size"])
+        return {"job_id": job_id, "upload": True, "morceau": MORCEAU, "upload_id": upload_id}
 
     @app.post("/api/recovery/mac")
     def mac_inventory(payload: MacInventory, owner_id: int = Depends(human_user)) -> dict:

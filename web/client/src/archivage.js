@@ -81,28 +81,52 @@ async function envoyer(jobId, blob, type, surProgression, remplacer) {
     body: JSON.stringify({ taille: blob.size, type, remplacer }),
   });
   if (!ouverture.ok) throw new Error((await ouverture.json()).detail || 'Envoi refusé.');
-  const { morceau } = await ouverture.json();
-  await envoyerMorceaux(jobId, blob, morceau, surProgression);
+  const { morceau, upload_id } = await ouverture.json();
+  await envoyerMorceaux(jobId, blob, morceau, surProgression, upload_id);
 }
 
-/** Envoie un fichier par morceaux, une fois l'envoi ouvert côté serveur. */
-export async function envoyerMorceaux(jobId, blob, morceau, surProgression) {
-  for (let debut = 0; debut < blob.size; debut += morceau) {
-    const tranche = blob.slice(debut, Math.min(debut + morceau, blob.size));
-    // Un morceau raté se retente : sur une heure de vidéo, un hoquet
-    // réseau est probable, et tout recommencer serait absurde.
-    let essai = 0;
-    for (;;) {
-      const reponse = await fetch(`/api/jobs/${jobId}/video?debut=${debut}`, {
-        method: 'PUT', body: tranche,
-      }).catch(() => null);
-      if (reponse?.ok) break;
-      if (++essai >= 4) {
-        throw new Error('Envoi de la vidéo interrompu — le réseau a lâché trop longtemps.');
+async function archiveReceipt(response, size) {
+  if (!response?.ok) return null;
+  const result = await response.json().catch(() => null);
+  if (!result || !Number.isSafeInteger(result.recu) || result.recu < 0 || result.recu > size
+      || result.total !== size || result.termine !== (result.recu === size)) return null;
+  return result;
+}
+
+/** Advance only to the offset confirmed by storage, including after a lost reply. */
+export async function envoyerMorceaux(jobId, blob, morceau, surProgression, uploadId) {
+  if (!blob.size || !Number.isSafeInteger(morceau) || morceau <= 0) {
+    throw new Error('La taille de l’enregistrement ou du morceau est invalide.');
+  }
+  const base = `/api/jobs/${jobId}/video`;
+  const headers = uploadId ? { 'X-Archive-Upload': uploadId } : {};
+  let offset = 0;
+  let retries = 0;
+  while (offset < blob.size) {
+    const body = blob.slice(offset, offset + morceau);
+    const response = await fetch(`${base}?debut=${offset}`, { method: 'PUT', headers, body }).catch(() => null);
+    let receipt = await archiveReceipt(response, blob.size);
+    if (receipt && receipt.recu > offset + body.size) receipt = null;
+    if (!receipt && uploadId) {
+      const state = await fetch(`${base}/progress`, { method: 'POST', headers }).catch(() => null);
+      if (state && [401, 403, 404, 409].includes(state.status)) {
+        const detail = await state.json().catch(() => null);
+        throw new Error(detail?.detail || 'Cet envoi ne peut plus être repris.');
       }
-      await new Promise((r) => setTimeout(r, 2000 * essai));
+      receipt = await archiveReceipt(state, blob.size);
     }
-    surProgression(Math.min(1, (debut + morceau) / blob.size));
+    if (receipt && receipt.recu > offset) {
+      offset = receipt.recu;
+      retries = 0;
+      surProgression(offset / blob.size);
+      continue;
+    }
+    if (receipt && receipt.recu < offset) {
+      offset = receipt.recu;
+      surProgression(offset / blob.size);
+    }
+    if (++retries >= 4) throw new Error('Le stockage n’a pas confirmé la réception du fichier. Réessaie l’envoi.');
+    await new Promise((resolve) => setTimeout(resolve, 2000 * retries));
   }
 }
 

@@ -203,6 +203,20 @@ Aucune reprise ni transcription ne démarre seule après restauration de la file
 
 Recette locale : [`client/tests/README.md`](client/tests/README.md).
 
+### Reprise d’un envoi d’archive
+
+Quand le navigateur joint un enregistrement, `POST /api/jobs/{id}/video`
+renvoie la taille des morceaux et un `upload_id`. La récupération depuis
+le Mac reçoit le même identifiant lors de son ouverture. Il distingue
+deux envois successifs sur une même réunion.
+
+Le navigateur envoie chaque morceau avec `X-Archive-Upload` et avance du
+nombre d’octets confirmé dans `recu`. Après une réponse perdue, il appelle
+`POST /api/jobs/{id}/video/progress` avec le même en-tête pour retrouver la
+position exacte. La progression atteint 100 % lorsque la taille totale et
+le reçu final correspondent au fichier. Pendant un remplacement, l’ancienne
+archive reste lisible jusqu’à la confirmation de la nouvelle.
+
 Un onglet ouvert avant un déploiement peut encore référencer un ancien
 worker. Le signal de démarrage du module distingue ce cas d'une erreur
 de fichier : un échec avant ce signal affiche « Recharger la page », sans
