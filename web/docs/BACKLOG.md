@@ -164,16 +164,7 @@ jamais en silence.
 utiliser pour ses pièces jointes. À terme, une vidéo de réunion devrait
 pouvoir vivre à côté du dossier client, dans Odoo, sans copie.
 
-**Où on en est (23/11)** : Ekonum a maintenant un compte de facturation
-Google Cloud. `GcsStockage`, le mélange Drive + GCS le temps de la bascule,
-la commande de migration et `bin/provisionner_gcs.sh` sont prêts (voir
-STOCKAGE-VIDEO.md, « Cloud Storage »). Restent à faire : créer le bucket,
-poser `EKOVIDEO_GCS_BUCKET`, puis migrer.
-
-**Pourquoi on avait attendu** : on a démarré sur un Drive partagé, qui ne
-demandait aucun compte de facturation GCP de plus. Le compte de service créé
-pour Drive est **le même** que celui dont Odoo aura besoin pour GCS : le
-travail d'identité est déjà fait.
+**Préparation du pilote**. La branche de migration contient l’adaptateur Cloud Storage et la coexistence avec Drive. Le pilote attend la validation du lot de vidéos gérées, du bucket, de sa région, de son coût et d’un compte de service d’archivage distinct. Le serveur réutilisera son fournisseur d’identité pour emprunter ce compte. Voir [Stockage vidéo](STOCKAGE-VIDEO.md#cloud-storage).
 
 **Ce que ça changera** : `web/app/stockage.py` expose une interface étroite
 (ouvrir un envoi, envoyer un morceau, lire une plage, supprimer). GCS en sera

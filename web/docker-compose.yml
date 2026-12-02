@@ -67,6 +67,10 @@ services:
       # y font office de serrure.
       EKOVIDEO_ENROLEMENT: "1"
 
+      # Both settings are required to write to the dedicated archive bucket.
+      EKOVIDEO_GCS_BUCKET: "${EKOVIDEO_GCS_BUCKET:-}"
+      EKOVIDEO_GCS_SERVICE_ACCOUNT: "${EKOVIDEO_GCS_SERVICE_ACCOUNT:-}"
+
       EKOVIDEO_WEB_STATE: "/data"
 
     volumes:

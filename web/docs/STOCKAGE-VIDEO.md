@@ -1,8 +1,6 @@
 # Stockage vidéo
 
-> **Bascule vers Cloud Storage préparée (23/11/2026).** Le code sait écrire dans un bucket
-> GCS et relire ce qui est resté dans Drive ; il suffit de nommer le bucket. Voir
-> « Cloud Storage » plus bas. Tant que `EKOVIDEO_GCS_BUCKET` n'est pas posé, rien ne change.
+> **Préparation du pilote Cloud Storage.** Le stockage actif est le Drive partagé. La section Cloud Storage décrit les paramètres du futur pilote.
 
 Les vidéos compressées vont dans le Drive partagé **« transcript — stockage »**, dont le seul
 membre est le compte de service `transcript-stockage@transcript-509912.iam.gserviceaccount.com`.
@@ -55,30 +53,23 @@ console d'administration Workspace → Drive partagés → « transcript — sto
 
 ## Cloud Storage
 
-Un bucket **`ekonum-transcript-reunions`**, à Paris (`europe-west9`), même projet, même compte
-de service, même fédération d'identité : rien de nouveau côté identité, seulement un second
-jeton à la portée `devstorage.read_write`.
+Le pilote nécessite un bucket privé et un compte de service dédié aux archives. Le compte Drive existant porte le nom d’affichage « transcript — stockage vidéo ». Confirmer les deux adresses complètes dans le projet. Le nom d’affichage seul ne permet pas de choisir le compte.
 
-**Autoclass jusqu'à Archive** plutôt qu'une classe froide figée. Une réunion se relit
-surtout dans les jours qui suivent, presque plus ensuite. Autoclass fait descendre seul un
-objet qu'on ne lit pas (Standard → Nearline à 30 jours → Coldline à 90 → Archive à 365) et
-le remonte en Standard dès qu'on le relit, **sans frais de récupération ni de suppression
-anticipée**. Il prélève 0,0025 $ par millier d'objets et par mois, ce qui est négligeable
-à notre échelle. Une classe Coldline ou Archive fixée à la main ferait payer chaque
-relecture et chaque suppression avant 90 ou 365 jours.
+La fédération d’identité utilise le même émetteur et le même fournisseur. Le sujet fédéré `transcript` doit avoir `roles/iam.workloadIdentityUser` sur le compte des archives. Ce compte reçoit `roles/storage.objectUser` sur le seul bucket validé. Le serveur demande un jeton de portée `devstorage.read_write` pour ce compte.
 
-Le reste du bucket : accès uniforme, prévention de l'accès public, et 7 jours de
-suppression douce (une vidéo effacée par erreur se restaure).
+La région, la classe et le coût doivent être validés avec le Portail avant de créer le bucket. Le script proposé configure Autoclass jusqu’à Archive, l’accès uniforme, la prévention de l’accès public et sept jours de suppression douce. Pour une autre politique, adapter d’abord la configuration du pilote.
 
 ### Mettre en place
 
+Après validation du compte, du bucket, de la région et de cette politique, un administrateur peut exécuter :
+
 ```bash
-gcloud auth login                                     # un humain, une fois
-web/bin/provisionner_gcs.sh transcript-509912         # bucket + droit du compte
+web/bin/provisionner_gcs.sh "$PROJECT" "$ARCHIVE_ACCOUNT" "$BUCKET" "$REGION"
 ```
 
-Le script vérifie d'abord que le projet est rattaché au compte de facturation. Ensuite, on
-ajoute au stack `EKOVIDEO_GCS_BUCKET=ekonum-transcript-reunions`. Dès lors :
+Le script vérifie le compte dédié et la facturation. L’activer côté serveur demande les deux variables `EKOVIDEO_GCS_BUCKET` et `EKOVIDEO_GCS_SERVICE_ACCOUNT`. Une configuration qui tenterait d’emprunter le compte Drive pour Cloud Storage est refusée avant tout accès à Google.
+
+Une fois le pilote activé :
 
 - tout envoi neuf va dans GCS (archive du navigateur, pièce jointe, téléphone) ;
 - un envoi Drive commencé avant la bascule va au bout chez Drive ;

@@ -27,6 +27,7 @@ import base64
 import hashlib
 import json
 import logging
+import re
 import uuid
 import urllib.error
 import urllib.parse
@@ -265,7 +266,7 @@ class DriveStockage(_ClientGoogle):
 
 
 class GcsStockage(_ClientGoogle):
-    """Un bucket Cloud Storage, piloté par le même compte de service.
+    """Un bucket Cloud Storage, piloté par un compte de service dédié.
 
     Le bucket est en **Autoclass** : un objet qu'on ne relit pas descend
     seul en Nearline, Coldline puis Archive, et remonte en Standard dès
@@ -455,17 +456,27 @@ def stockage_depuis(config) -> DriveStockage | StockageMixte:
     """
     from .identite import IdentiteGoogle
 
-    def identite(portee: str) -> IdentiteGoogle:
+    def identite(compte: str, portee: str) -> IdentiteGoogle:
         return IdentiteGoogle(
             chemin_cle=config.gcp_cle,
             fournisseur=config.gcp_fournisseur,
-            compte=config.gcp_compte,
+            compte=compte,
             emetteur=config.public_url,
             portee=portee,
         )
 
-    drive = DriveStockage(identite(PORTEE), config.video_dossier,
+    drive = DriveStockage(identite(config.gcp_compte, PORTEE), config.video_dossier,
                           lecture_seule=bool(config.gcs_bucket))
     if not config.gcs_bucket:
         return drive
-    return StockageMixte(GcsStockage(identite(PORTEE_GCS), config.gcs_bucket), drive)
+    drive_account = config.gcp_compte.strip().lower()
+    archive_account = config.gcs_service_account.strip().lower()
+    # Numeric IDs and alternate spellings could identify the same principal.
+    account_email = r"[a-z0-9-]+@[a-z0-9-]+\.iam\.gserviceaccount\.com"
+    if (not re.fullmatch(account_email, drive_account)
+            or not re.fullmatch(account_email, archive_account)
+            or archive_account == drive_account):
+        raise StockageIndisponible(
+            "Cloud Storage exige l’adresse d’un compte de service distinct du compte Drive."
+        )
+    return StockageMixte(GcsStockage(identite(archive_account, PORTEE_GCS), config.gcs_bucket), drive)

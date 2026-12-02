@@ -10,6 +10,8 @@ import base64
 import hashlib
 import io
 import json
+import os
+import subprocess
 import tempfile
 import unittest
 import urllib.error
@@ -219,9 +221,54 @@ class StockageDepuisTestCase(unittest.TestCase):
     def _config(self, **values):
         from types import SimpleNamespace
 
-        base = dict(gcp_cle=Path("/nonexistent.pem"), gcp_fournisseur="projects/1/x", gcp_compte="sa@x",
-                    public_url="https://transcript.ekonum.fr", video_dossier="shared", gcs_bucket="")
+        base = dict(gcp_cle=Path("/nonexistent.pem"), gcp_fournisseur="projects/1/x", gcp_compte="drive@test-project.iam.gserviceaccount.com",
+                    public_url="https://transcript.test", video_dossier="shared", gcs_bucket="",
+                    gcs_service_account="archive@test-project.iam.gserviceaccount.com")
         return SimpleNamespace(**{**base, **values})
+
+    def test_config_uses_different_iam_principals_and_scopes(self):
+        config = self._config(gcs_bucket="test-bucket")
+        with mock.patch("app.identite.IdentiteGoogle") as identite:
+            module.stockage_depuis(config)
+        self.assertEqual([(call.kwargs["compte"], call.kwargs["portee"])
+                          for call in identite.call_args_list], [
+            (config.gcp_compte, module.PORTEE),
+            (config.gcs_service_account, module.PORTEE_GCS),
+        ])
+        self.assertEqual({call.kwargs["fournisseur"] for call in identite.call_args_list},
+                         {config.gcp_fournisseur})
+
+    def test_bucket_requires_a_distinct_account_email(self):
+        drive = self._config().gcp_compte
+        for drive_account, archive_account in [
+            (drive, ""), (drive, f" {drive.upper()} "),
+            (drive, "123456789"), ("123456789", drive),
+        ]:
+            with self.subTest(drive=drive_account, archive=archive_account):
+                config = self._config(gcs_bucket="test-bucket", gcp_compte=drive_account,
+                                      gcs_service_account=archive_account)
+                with self.assertRaisesRegex(StockageIndisponible, "distinct"):
+                    module.stockage_depuis(config)
+
+    def test_provisioning_refuses_drive_account_before_running_gcloud(self):
+        script = Path(__file__).resolve().parents[1] / "bin/provisionner_gcs.sh"
+        account = "transcript-stockage@test-project.iam.gserviceaccount.com"
+        # An empty PATH makes reaching a gcloud command fail with a different code.
+        result = subprocess.run(["/bin/bash", str(script), "test-project", account, "test-bucket", "test-region"],
+                                env={"PATH": ""}, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("distinct", result.stderr)
+
+    def test_env_reads_archive_settings_separately(self):
+        from app.settings import Settings
+
+        with mock.patch.dict(os.environ, {"EKOVIDEO_GCS_BUCKET": " test-bucket ",
+                             "EKOVIDEO_GCS_SERVICE_ACCOUNT": " archives@test-project.iam.gserviceaccount.com "},
+                             clear=True):
+            settings = Settings.from_env()
+        self.assertEqual(settings.gcs_bucket, "test-bucket")
+        self.assertEqual(settings.gcs_service_account, "archives@test-project.iam.gserviceaccount.com")
+        self.assertEqual(settings.gcp_compte, "")
 
     def test_drive_alone_until_a_bucket_is_named(self):
         from app.stockage import stockage_depuis

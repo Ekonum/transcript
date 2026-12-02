@@ -430,7 +430,13 @@ def create_app(
                     and (config.video_dossier or config.gcs_bucket))
 
     def stockage_disponible() -> bool:
-        return stockage_factory is not None or stockage_configure()
+        if stockage_factory is not None:
+            return True
+        try:
+            stockage()  # Configuration locale uniquement, aucun appel à Google.
+        except StockageIndisponible:
+            return False
+        return True
 
     def effacer(job_id: int) -> None:
         """Supprime une réunion pour de bon, vidéo comprise.

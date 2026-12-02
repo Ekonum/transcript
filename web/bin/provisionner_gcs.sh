@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Creates the Cloud Storage bucket for transcript's videos and lets the
-# existing service account (bin/provisionner_gcp.sh) use it. Idempotent.
+# dedicated archive service account use it. Idempotent.
 #
 #   gcloud auth login                                   # a human, once
-#   web/bin/provisionner_gcs.sh transcript-509912 [bucket] [location]
+#   web/bin/provisionner_gcs.sh PROJECT ARCHIVE_SERVICE_ACCOUNT BUCKET LOCATION
 #
 # What it creates, and nothing else:
 #   - the Cloud Storage API in the project (billing must be linked: the
@@ -19,12 +19,23 @@
 set -euo pipefail
 
 PROJET="${1:?projet GCP attendu}"
-BUCKET="${2:-ekonum-transcript-reunions}"
-LIEU="${3:-europe-west9}"
-COMPTE="transcript-stockage@${PROJET}.iam.gserviceaccount.com"
+COMPTE="${2:?adresse du compte de service Cloud Storage attendue}"
+BUCKET="${3:?bucket validé attendu}"
+LIEU="${4:?région validée attendue}"
+# Use canonical addresses in this project. A display name can be shared.
+if [[ ! "$COMPTE" =~ ^[a-z][a-z0-9-]+@ ]] ||
+   [[ "${COMPTE#*@}" != "${PROJET}.iam.gserviceaccount.com" ]] ||
+   [[ "$COMPTE" == "transcript-stockage@${PROJET}.iam.gserviceaccount.com" ]] ||
+   [[ "$COMPTE" == "${EKOVIDEO_GCP_COMPTE:-}" ]]; then
+  echo "Le compte Cloud Storage doit être distinct du compte Drive." >&2
+  exit 2
+fi
 
 g() { gcloud --project "$PROJET" --quiet "$@"; }
 etape() { printf '\n→ %s\n' "$*"; }
+
+etape "Compte de service Cloud Storage"
+g iam service-accounts describe "$COMPTE" --format='value(email)' >/dev/null
 
 etape "Facturation"
 if [ "$(g billing projects describe "$PROJET" --format='value(billingEnabled)')" != "True" ]; then
@@ -61,6 +72,7 @@ cat <<FIN
 
 Variable du stack (rien de secret), en plus des trois existantes :
   EKOVIDEO_GCS_BUCKET=${BUCKET}
+  EKOVIDEO_GCS_SERVICE_ACCOUNT=${COMPTE}
 
 Puis, dans le conteneur :
   python -m web.app.migration_gcs             # combien, et quel poids
