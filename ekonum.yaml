@@ -81,7 +81,11 @@ health:
   ready: /readyz                  # 503 si la base ou le broker ne répond pas
 
 # Routes protégées par l'application elle-même, hors de Cloudflare Access :
-# le téléphone y présente un jeton Keycloak du client ekonum-device
-# (web/app/mobile.py). Le portail pose l'exemption après approbation.
+# - /api/mobile : le téléphone y présente un jeton Keycloak du client ekonum-device
+#   (web/app/mobile.py) ;
+# - /api/v1/recordings : ekotime y lit, en lecture seule, la journée d'une personne
+#   avec le jeton Keycloak de cette personne, délivré au CLI ekonum-secret pour
+#   l'audience transcript (web/app/lecture.py).
+# Le portail pose l'exemption après approbation.
 exposes:
-  public_paths: [/api/mobile]
+  public_paths: [/api/mobile, /api/v1/recordings]

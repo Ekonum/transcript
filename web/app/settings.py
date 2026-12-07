@@ -139,6 +139,9 @@ class Settings:
     keycloak_link_legacy: bool = False
     # The phone app's Keycloak client: accepted on /api/mobile/* only.
     keycloak_device_party: str = "ekonum-device"
+    # The workstation CLI (ekonum-secret), through which ekotime presents the
+    # person's token: accepted on /api/v1/recordings only, read-only.
+    keycloak_reader_party: str = "ekonum-secret"
     gemini_key_source: str = "vault"
 
     @classmethod
@@ -172,6 +175,7 @@ class Settings:
             keycloak_jwks_url=os.environ.get("EKOVIDEO_KEYCLOAK_JWKS_URL", "").strip(),
             keycloak_link_legacy=_flag("EKOVIDEO_KEYCLOAK_LINK_LEGACY"),
             keycloak_device_party=os.environ.get("EKOVIDEO_KEYCLOAK_DEVICE_PARTY", "ekonum-device").strip(),
+            keycloak_reader_party=os.environ.get("EKOVIDEO_KEYCLOAK_READER_PARTY", "ekonum-secret").strip(),
             access_team_domain=team,
             access_aud=os.environ.get("EKOVIDEO_ACCESS_AUD", "").strip(),
             broker_url=_broker_url(),
