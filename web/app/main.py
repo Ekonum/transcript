@@ -48,8 +48,11 @@ from cloud_transcription import (
     build_enrich_prompt,
     CLOUD_TRANSCRIPTION_MODELS,
     CloudChunkResult,
+    CloudUsage,
     CloudTranscriptionError,
+    GeminiClient,
     canonical_cloud_model_id,
+    compute_cost_usd,
     chunk_seconds_for_model,
     estimate_cloud_cost,
     merge_chunk_results,
@@ -64,6 +67,7 @@ from . import avancement
 from .auth import AccessVerifier, AuthError, KeycloakVerifier
 from .oidc import OidcLogin, pkce_pair, safe_next
 from .mobile import register_mobile_routes
+from .lecture import register_reading_routes
 from .user_identity import IdentityConflict
 from .chatter import ChatterError, composer
 from .client_diagnostics import browser_family, error_summary
@@ -331,6 +335,7 @@ def create_app(
     keycloak_verifier: KeycloakVerifier | None = None,
     oidc_login: OidcLogin | None = None,
     device_verifier: KeycloakVerifier | None = None,
+    reader_verifier: KeycloakVerifier | None = None,
     odoo_factory=None,
     stockage_factory=None,
     google_opener=None,
@@ -2370,6 +2375,47 @@ a:focus-visible {{outline:3px solid currentColor;outline-offset:3px}}
                 jwk_client=keycloak._client(), required_app_scope=f"app-{config.keycloak_audience}"),
         )
 
+    def summarize_meeting(job: dict[str, Any]) -> str | None:
+        """A few sentences on a finished meeting, for those who read the day
+        rather than the transcript (ekotime). Written by the provider of the
+        text steps, counted in the team budget, never past it."""
+        if db.month_spend_usd() >= config.monthly_budget_usd:
+            return None
+        data = (
+            f"Titre : {job.get('title') or job.get('filename') or ''}\n"
+            f"Dossier Odoo : {job.get('odoo_record_name') or '—'}\n\n"
+            f"Transcription :\n{(job.get('transcript') or '')[:SUMMARY_INPUT_CHARS]}"
+        )
+        if context_provider() == "openai":
+            obj, usage = OpenAITextClient(openai_keys.get()).structured(
+                SUMMARY_INSTRUCTIONS, data, SUMMARY_SCHEMA)
+            provider = "openai"
+        else:
+            raw = GeminiClient(keys.get()).generate_text_json(
+                model_id=MODELE_ENRICHISSEMENT, prompt=SUMMARY_INSTRUCTIONS + "\n\n" + data,
+                schema=SUMMARY_SCHEMA)
+            obj, usage = _gemini_json(raw, MODELE_ENRICHISSEMENT)
+            provider = "gemini"
+        db.add_api_usage(
+            job_id=int(job["id"]), provider=provider, model=usage.model, step="resume",
+            input_tokens=usage.input_tokens, output_tokens=usage.output_tokens,
+            cost_usd=usage.cost_usd,
+        )
+        summary = " ".join(str(obj.get("summary") or "").split())
+        return summary[:SUMMARY_MAX_CHARS] or None
+
+    if keycloak is not None:
+        # ekotime reads a person's day with the person's own token, issued to
+        # the workstation CLI for this audience (web/app/lecture.py).
+        register_reading_routes(
+            app, db=db, summarize=summarize_meeting,
+            verifier=reader_verifier or KeycloakVerifier(
+                config.keycloak_issuer, config.keycloak_audience,
+                config.keycloak_reader_party, config.keycloak_jwks_url,
+                jwk_client=keycloak._client(), required_app_scope=f"app-{config.keycloak_audience}",
+                tolerated_app_scopes=frozenset({"app-secret-broker"})),
+        )
+
     register_recovery_routes(
         app,
         db=db,
@@ -2593,3 +2639,35 @@ def _discard(path: Path) -> None:
 # uvicorn monte l'application par la fabrique — « uvicorn app.main:create_app
 # --factory » — pour qu'importer ce module (dans les tests, par exemple) ne
 # déclenche ni lecture d'environnement ni ouverture de base.
+
+
+SUMMARY_INSTRUCTIONS = (
+    "Tu résumes une réunion professionnelle pour quelqu'un qui reconstitue sa journée de travail. "
+    "En français, deux à quatre phrases : l'objet, avec qui (société ou personnes nommées), "
+    "ce qui a été décidé ou fait, et les suites prévues s'il y en a. Uniquement ce que dit la "
+    "transcription : pas de supposition, pas de formule de politesse, pas de liste."
+)
+SUMMARY_SCHEMA = {
+    "type": "OBJECT",
+    "properties": {"summary": {"type": "STRING"}},
+    "required": ["summary"],
+}
+# About four hours of speech; a longer transcript is summarised from its start.
+SUMMARY_INPUT_CHARS = 300_000
+SUMMARY_MAX_CHARS = 1_200
+
+
+def _gemini_json(payload: dict, model_id: str) -> tuple[dict, CloudUsage]:
+    """The JSON object and the cost of a Gemini text answer."""
+    parts = (((payload.get("candidates") or [{}])[0].get("content") or {}).get("parts")) or []
+    text = "".join(str(part.get("text") or "") for part in parts).strip()
+    try:
+        obj = json.loads(text) if text else {}
+    except json.JSONDecodeError as exc:
+        raise CloudTranscriptionError("Réponse JSON Gemini illisible.", code="cloud_parse") from exc
+    meta = payload.get("usageMetadata") or {}
+    inputs = int(meta.get("promptTokenCount") or 0)
+    outputs = int(meta.get("candidatesTokenCount") or 0) + int(meta.get("thoughtsTokenCount") or 0)
+    return (obj if isinstance(obj, dict) else {}), CloudUsage(
+        model=model_id, input_tokens=inputs, output_tokens=outputs,
+        cost_usd=compute_cost_usd(model_id, inputs, outputs))

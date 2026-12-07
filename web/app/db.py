@@ -346,6 +346,11 @@ class Database:
             ("video_lectures", "INTEGER NOT NULL DEFAULT 0"),
             ("archived_at", "TEXT"),
             ("deleted_at", "TEXT"),
+            # A few sentences on the meeting, written on first read and kept
+            # with the fingerprint of the transcript it summarises: an edited
+            # or re-run transcript gets a new summary, never a stale one.
+            ("summary", "TEXT"),
+            ("summary_source", "TEXT"),
         ):
             self._ensure_column(conn, "jobs", colonne, ddl)
 
@@ -500,6 +505,44 @@ class Database:
             )
             conn.execute("UPDATE users SET email = ? WHERE id = ?", (identity.email, user_id))
             return user_id
+
+    def user_id_for_keycloak_subject(self, issuer: str, subject: str) -> int | None:
+        """The account already linked to this identity, never a new one.
+
+        A read on someone's behalf must not create or link an account: the
+        link is made when the person signs in to transcript themselves."""
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT user_id FROM user_keycloak_identities WHERE issuer = ? AND subject = ?",
+                (issuer, subject),
+            ).fetchone()
+            return int(row["user_id"]) if row else None
+
+    def transcribed_meetings_between(self, owner_id: int, start: str, end: str) -> list[dict[str, Any]]:
+        """Transcribed meetings of one person, roughly between two UTC instants.
+
+        ``meeting_date`` is UTC ISO (``…+00:00``) and ``created_at`` UTC
+        ``YYYY-MM-DD HH:MM:SS``: both compare as text on the date part, so
+        the caller widens the bounds by a day and filters exactly."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT id, filename, duration_seconds, title, transcript, meeting_date, created_at, "
+                "odoo_model, odoo_record_id, odoo_record_name, odoo_message_id, "
+                "summary, summary_source FROM jobs "
+                "WHERE owner_id = ? AND deleted_at IS NULL AND status = 'termine' "
+                "AND substr(COALESCE(meeting_date, created_at), 1, 10) BETWEEN ? AND ? "
+                "ORDER BY COALESCE(meeting_date, created_at), id",
+                (owner_id, start[:10], end[:10]),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+    def set_summary(self, job_id: int, summary: str, source: str) -> None:
+        """Keep a summary with the fingerprint of the transcript it was written from."""
+        with self.connect() as conn:
+            conn.execute(
+                "UPDATE jobs SET summary = ?, summary_source = ? WHERE id = ?",
+                (summary, source, job_id),
+            )
 
     def user_profile(self, owner_id: int) -> dict:
         with self.connect() as conn:

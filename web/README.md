@@ -296,6 +296,53 @@ Une réponse 204 avec `Tus-Version: 1.0.0` indique que le service est prêt à
 recevoir une demande authentifiée. En mode Access, le routeur mobile est
 désactivé et cette requête peut répondre 405 sans en-tête tus.
 
+### La journée d'une personne, lue par ekotime
+
+ekotime reconstitue la journée de travail de chacun et écrit ses feuilles de
+temps. Il lit ici, **en lecture seule et au nom de la personne**, les
+réunions transcrites d'une journée (`web/app/lecture.py`) :
+
+```
+GET /api/v1/recordings?date=2026-12-04&tz=Europe/Paris
+Authorization: Bearer <jeton Keycloak de la personne>
+```
+
+```json
+{"date": "2026-12-04", "timezone": "Europe/Paris", "recordings": [{
+  "id": 352, "started_at": "2026-12-04T09:30:00+01:00",
+  "received_at": "2026-12-04T11:02:00+01:00", "duration_seconds": 3725.4,
+  "title": "Reprise des stocks Acritec",
+  "odoo": {"model": "crm.lead", "id": 42, "name": "Acritec — ERP", "message_id": 7},
+  "summary": "Point avec Acritec sur la reprise des stocks…"}]}
+```
+
+- **La journée** : de minuit à minuit dans `tz` (défaut `Europe/Paris`), sur le
+  début de l'enregistrement. Seules les réunions transcrites de la personne
+  sont rendues ; la corbeille et les traitements inachevés sont exclus.
+- **`started_at`** vaut `null` quand le début n'est pas connu : la réunion est
+  alors rangée dans la journée par `received_at`, l'heure d'arrivée dans
+  Transcript. Ne pas la placer à cette heure-là.
+- **`odoo`** : l'objet dont le chatter reçoit la transcription. `message_id`
+  vaut `null` tant que la note n'y est pas déposée ; `odoo` vaut `null` sans
+  dossier rattaché.
+- **`summary`** : deux à quatre phrases, écrites à la première lecture par le
+  fournisseur des étapes de texte, comptées dans le budget de l'équipe, puis
+  gardées avec l'empreinte de la transcription : une transcription modifiée
+  en reçoit une nouvelle. `null` si elle n'a pas pu être écrite (budget
+  atteint, fournisseur indisponible) ; la lecture suivante réessaie.
+
+**Le jeton** est celui que le CLI des postes délivre déjà à ekotime pour
+sync-hub, demandé pour Transcript : `ekonum-secret run --token transcript`.
+Transcript exige `aud` ∋ transcript, `azp` = `ekonum-secret`
+(`EKOVIDEO_KEYCLOAK_READER_PARTY`) et la scope `app-transcript`, que
+`app-secret-broker` peut accompagner. Un autre client est refusé, même pour
+la même personne. Le compte doit déjà être relié à Keycloak : la lecture
+n'en crée ni n'en relie aucun et répond 403 tant que la personne ne s'est pas
+connectée une fois à Transcript. La route n'existe qu'en mode `keycloak-jwt`,
+comme celles du téléphone. Le manifeste déclare `/api/v1/recordings` dans
+`exposes.public_paths` : l'exemption Cloudflare Access attend l'approbation de
+la page « Chemins publics » du portail.
+
 ### Rodage sans intervention
 
 `?source=/chemin` charge un fichier servi par le serveur au lieu de
@@ -326,6 +373,7 @@ bout sans humain. Même origine, derrière Access comme le reste.
 | `EKOVIDEO_TRANSCRIPTION_ADMINS` | Comptes qui peuvent choisir le moteur dans « Mon compte ». Liste séparée par des virgules, vide par défaut. Format `access:adresse-verifiee` (adresse en minuscules) ou `keycloak:sub` (identifiant du compte dans l’issuer configuré). |
 | `EKONUM_OPENAI_ITEM` | Élément du coffre contenant la clé du projet Transcript. Défaut « Ekonum - OpenAI Platform Transcript key », champ « Clé API ». |
 | `EKOVIDEO_OPENAI_CONTEXT_SOL_FAST` | `1` par défaut. Sol Fast utilise une connexion persistante pour chaque enquête de contexte et Terra prend le relais en cas d’échec. Passer à `0` pour utiliser Terra directement. |
+| `EKOVIDEO_KEYCLOAK_READER_PARTY` | Client Keycloak dont les jetons de personne sont admis sur `/api/v1/recordings`, en lecture seule (défaut `ekonum-secret`, le CLI des postes qu'utilise ekotime) |
 | `EKOVIDEO_MONTHLY_BUDGET_USD` | Plafond d'équipe (défaut 32, soit ~30 €) |
 | `EKOVIDEO_ODOO_URL` / `_DB` / `_LOGIN` | Odoo — facultatif ; absent, l'enrichissement se tait |
 
