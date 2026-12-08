@@ -176,12 +176,14 @@ class TranscriptionSettingsTest(TestCase):
                                    headers=self.member, content=b"audio")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["investigation"]["record"], record)
+        self.assertIn("agenda;dur=", response.headers["Server-Timing"])
         gateway.meetings.assert_called_once()
         gateway.resume_dossier.assert_called_once_with("project.task", 41)
         self.assertTrue(all(call.args == (owner,) for call in gateway_for_owner.call_args_list))
 
     def test_sol_probe_retries_only_the_failed_investigation_and_records_both_models(self):
         from app.openai_context import SOL_CONTEXT_MODEL, SolContextUnavailable
+        from app.openai_text import CONTEXT_AUDIO_MODEL
         from cloud_transcription import CloudUsage
 
         self.settings = replace(self.settings, context_default="openai", openai_context_sol_fast=True)
@@ -197,9 +199,8 @@ class TranscriptionSettingsTest(TestCase):
         hunt_session = MagicMock(usage=abandoned)
         hunt_session.__enter__.return_value = hunt_session
 
-        def listen(path, *, structured, **_):
-            data, usage = structured("Identifie", "Atelier fictif", {})
-            return Indices(organisations=data["organisations"], usage=usage)
+        heard = Mock(segments=[{"text": "Atelier fictif"}],
+                     usage=CloudUsage(CONTEXT_AUDIO_MODEL, 100, 20, .003))
 
         def hunt(_clues, **options):
             if "investigation_factory" in options:
@@ -207,7 +208,7 @@ class TranscriptionSettingsTest(TestCase):
             return Conclusion(dossier=record, confiance="probable", usage=terra)
 
         with (self.client(database=db, odoo_factory=lambda _: gateway) as client,
-              patch("app.main.identifier", side_effect=listen) as identify,
+              patch("app.sonde.OpenAITranscribeProvider.transcribe", return_value=heard) as listen,
               patch("app.main.SolContextConnection", side_effect=[
                   listen_session, hunt_session,
               ]),
@@ -216,14 +217,34 @@ class TranscriptionSettingsTest(TestCase):
             original_model = client.post("/api/jobs", headers=self.member, json=self.job_payload).json()["model"]
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["investigation"]["record"], record)
-        self.assertEqual(response.json()["cost_usd"], .007)
+        self.assertEqual(response.json()["cost_usd"], .010)
+        metrics = dict(pair.split(";dur=") for pair in response.headers["Server-Timing"].split(", "))
+        self.assertEqual(set(metrics), {"sonde_ecoute", "sonde_identification", "enquete", "total"})
+        self.assertTrue(all(0 <= float(value) <= float(metrics["total"]) for value in metrics.values()))
         self.assertEqual(original_model, DEFAULT_CLOUD_MODEL)
-        identify.assert_called_once()
+        listen.assert_called_once()
         self.assertEqual(investigate.call_count, 2)
         with db.connect() as conn:
-            usage = conn.execute("SELECT step, model FROM api_usage ORDER BY id").fetchall()
+            usage = conn.execute("SELECT step, model, cost_usd FROM api_usage ORDER BY id").fetchall()
         self.assertEqual([tuple(row) for row in usage], [
-            ("sonde_identification", SOL_CONTEXT_MODEL),
-            ("sonde_enquete_repli", SOL_CONTEXT_MODEL),
-            ("sonde_enquete", TEXT_MODEL),
+            ("sonde_ecoute", CONTEXT_AUDIO_MODEL, .003),
+            ("sonde_identification", SOL_CONTEXT_MODEL, .004),
+            ("sonde_enquete_repli", SOL_CONTEXT_MODEL, .002),
+            ("sonde_enquete", TEXT_MODEL, .001),
         ])
+
+    def test_paid_audio_is_recorded_if_text_identification_fails(self):
+        from app.openai_text import CONTEXT_AUDIO_MODEL
+        from cloud_transcription import CloudTranscriptionError, CloudUsage
+
+        self.settings = replace(self.settings, context_default="openai", openai_context_sol_fast=False)
+        db = Database(self.settings.db_path)
+        heard = Mock(segments=[{"text": "Bonjour"}], usage=CloudUsage(CONTEXT_AUDIO_MODEL, 10, 2, .003))
+        with (self.client(database=db) as client,
+              patch("app.sonde.OpenAITranscribeProvider.transcribe", return_value=heard),
+              patch("app.sonde.OpenAITextClient.structured", side_effect=CloudTranscriptionError("indisponible"))):
+            response = client.post("/api/probe", headers=self.member, content=b"audio")
+        self.assertEqual(response.status_code, 502)
+        with db.connect() as conn:
+            usage = conn.execute("SELECT step, model, cost_usd FROM api_usage").fetchall()
+        self.assertEqual([tuple(row) for row in usage], [("sonde_ecoute", CONTEXT_AUDIO_MODEL, .003)])
