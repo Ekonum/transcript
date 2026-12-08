@@ -342,6 +342,9 @@ class Database:
             ("video_received", "INTEGER"),
             # Public correlation ID, independent of the private storage URL.
             ("video_upload_id", "TEXT"),
+            # Only a new Mac import that has never sent any bytes may be
+            # automatically discarded. Existing uploads remain resumable.
+            ("mac_draft_discardable", "INTEGER"),
             ("video_uploaded_at", "TEXT"),
             ("video_lectures", "INTEGER NOT NULL DEFAULT 0"),
             ("archived_at", "TEXT"),
@@ -862,16 +865,44 @@ class Database:
             conn.execute("DELETE FROM segments_fts WHERE job_id = ?", (job_id,))
             conn.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
 
-    def ouvrir_envoi_video(self, job_id: int, session: str, taille: int) -> str:
+    def discard_import_draft(self, job_id: int, owner_id: int, source: str, *,
+                             checksum: str | None = None, upload_id: str | None = None) -> None:
+        """Remove only the unpublished import the caller still owns."""
+        with self.connect() as conn:
+            deleted = conn.execute(
+                """DELETE FROM jobs WHERE id = ? AND owner_id = ? AND video_file_id IS NULL
+                   AND json_extract(context_json, '$.recovered_from') = ?
+                   AND (? IS NULL OR json_extract(context_json, '$.checksum') = ?)
+                   AND ((? IS NULL AND video_session IS NULL AND video_upload_id IS NULL) OR
+                        (mac_draft_discardable = 1 AND video_upload_id = ? AND COALESCE(video_received, 0) = 0))
+                   AND NOT EXISTS (SELECT 1 FROM job_chunks WHERE job_id = jobs.id)
+                   AND NOT EXISTS (SELECT 1 FROM recovered_sources WHERE job_id = jobs.id)
+                   RETURNING id""",
+                (job_id, owner_id, source, checksum, checksum, upload_id, upload_id),
+            ).fetchone()
+            if deleted:
+                conn.execute("DELETE FROM segments_fts WHERE job_id = ?", (job_id,))
+
+    def ouvrir_envoi_video(self, job_id: int, session: str, taille: int, *, mac_import: bool = False) -> str:
         """La vidéo déjà là, s'il y en a une, reste lisible jusqu'à ce que
-        la nouvelle soit entière : un envoi abandonné ne la perd pas."""
+        la nouvelle soit entière. Un import Mac réessayé garde la trace
+        d'une écriture éventuelle dans sa session précédente."""
         upload_id = secrets.token_hex(16)
         with self.connect() as conn:
             conn.execute(
                 "UPDATE jobs SET video_session = ?, video_bytes = ?, video_received = 0, "
-                "video_upload_id = ? WHERE id = ?", (session, int(taille), upload_id, job_id),
+                "video_upload_id = ?, mac_draft_discardable = "
+                "(? AND video_file_id IS NULL AND (video_session IS NULL OR mac_draft_discardable = 1)) "
+                "WHERE id = ?", (session, int(taille), upload_id, mac_import, job_id),
             )
         return upload_id
+
+    def keep_started_mac_import(self, job_id: int, session: str) -> bool:
+        with self.connect() as conn:
+            return conn.execute(
+                "UPDATE jobs SET mac_draft_discardable = 0 WHERE id = ? AND video_session = ?",
+                (job_id, session),
+            ).rowcount == 1
 
     def attach_recovered_video(self, job_id: int, file_id: str, size: int) -> bool:
         """Publish a server-side copy only while the meeting still has no recording."""

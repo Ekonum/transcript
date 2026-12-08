@@ -99,10 +99,10 @@ class MacRecoveryTestCase(unittest.TestCase):
     def test_un_envoi_interrompu_se_reprend_ou_s_abandonne(self):
         f = fichier("Point Cambon.m4a")
         premier = self.client.post("/api/recovery/mac/import", json={"file": f}).json()["job_id"]
-        second = self.client.post("/api/recovery/mac/import", json={"file": f}).json()["job_id"]
-        self.assertEqual(premier, second, "pas de seconde réunion pour le même fichier")
+        second = self.client.post("/api/recovery/mac/import", json={"file": f}).json()
+        self.assertEqual(premier, second["job_id"], "pas de seconde réunion pour le même fichier")
         self.assertEqual(self.client.post("/api/recovery/mac/abandon",
-                                          json={"file": f, "job_id": premier}).status_code, 204)
+                                          json={"file": f, "job_id": premier, "upload_id": second["upload_id"]}).status_code, 204)
         self.assertIsNone(self.db.get_job(premier))
 
     def test_abandonner_ne_retire_jamais_une_reunion_terminee(self):
@@ -111,6 +111,73 @@ class MacRecoveryTestCase(unittest.TestCase):
         self._envoyer(job_id, 40)
         self.client.post("/api/recovery/mac/abandon", json={"file": f, "job_id": job_id})
         self.assertIsNotNone(self.db.get_job(job_id))
+
+    def test_abandon_before_the_final_receipt_preserves_the_archive(self):
+        from threading import Event, Thread
+        from unittest.mock import patch
+        from fastapi.testclient import TestClient
+
+        f = fichier("Recette.mp4")
+        upload = self.client.post("/api/recovery/mac/import", json={"file": f}).json()
+        job_id = upload["job_id"]
+        accepted, release = Event(), Event()
+        transfer = self.stockage.upload_chunk
+        results = []
+
+        def delayed_receipt(*args):
+            receipt = transfer(*args)
+            accepted.set()
+            if not release.wait(5):
+                raise RuntimeError("Le test n'a pas libéré le reçu.")
+            return receipt
+
+        def upload_all():
+            with TestClient(self.app) as other:
+                results.append(other.put(f"/api/jobs/{job_id}/video?debut=0",
+                    headers={"X-Archive-Upload": upload["upload_id"]}, content=b"m" * f["size"]))
+
+        with patch.object(self.stockage, "upload_chunk", side_effect=delayed_receipt):
+            thread = Thread(target=upload_all)
+            thread.start()
+            try:
+                self.assertTrue(accepted.wait(5))
+                response = self.client.post("/api/recovery/mac/abandon", json={
+                    "file": f, "job_id": job_id, "upload_id": upload["upload_id"]})
+                self.assertEqual(response.status_code, 204)
+            finally:
+                release.set()
+                thread.join(6)
+        self.assertEqual(results[0].status_code, 200)
+        self.assertEqual(self.client.get(f"/api/jobs/{job_id}/video").content, b"m" * f["size"])
+
+    def test_an_old_tab_cannot_abandon_a_newer_import(self):
+        f = fichier("Recette.mp4")
+        first = self.client.post("/api/recovery/mac/import", json={"file": f}).json()
+        new = self.client.post("/api/recovery/mac/import", json={"file": f}).json()
+        self.assertEqual(first["job_id"], new["job_id"])
+        for stale in ({"upload_id": first["upload_id"]}, {}):
+            self.client.post("/api/recovery/mac/abandon", json={"file": f, "job_id": first["job_id"], **stale})
+            self.assertIsNotNone(self.db.get_job(new["job_id"]))
+        self.client.post("/api/recovery/mac/abandon", json={"file": f, "job_id": new["job_id"],
+                                                            "upload_id": new["upload_id"]})
+        self.assertIsNone(self.db.get_job(new["job_id"]))
+
+    def test_partial_or_legacy_import_remains_available_across_a_retry(self):
+        f = fichier("Recette.mp4")
+        first = self.client.post("/api/recovery/mac/import", json={"file": f}).json()
+        job_id = first["job_id"]
+        self.client.put(f"/api/jobs/{job_id}/video?debut=0", content=b"m" * 10)
+        again = self.client.post("/api/recovery/mac/import", json={"file": f}).json()
+        self.client.post("/api/recovery/mac/abandon", json={"file": f, "job_id": job_id,
+                                                            "upload_id": again["upload_id"]})
+        self.assertEqual(self.db.get_job(job_id)["video_upload_id"], again["upload_id"])
+        # A session predating this safeguard has no proof that storage was untouched.
+        with self.db.connect() as conn:
+            conn.execute("UPDATE jobs SET mac_draft_discardable=NULL WHERE id=?", (job_id,))
+        self.client.post("/api/recovery/mac/abandon", json={"file": f, "job_id": job_id,
+                                                            "upload_id": again["upload_id"]})
+        self._envoyer(job_id, f["size"])
+        self.assertEqual(self.client.get(f"/api/jobs/{job_id}/video").content, b"m" * f["size"])
 
     def _reunion_deja_transcrite(self, owner_id=None):
         job_id = self.db.create_job(owner_id=owner_id or self.moi, filename="Point Cambon.mov", duration_seconds=600,
